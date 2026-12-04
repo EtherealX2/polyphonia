@@ -76,16 +76,15 @@ const colorLum = (c) => {
     return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
 };
 
-export default async function activate(folium) {
-    if (!folium.host || !folium.host.folium || folium.host.folium.minor < 7) {
-        folium.log.error('需要 Folium 1.7+（Folia 0.7.20+）');
+export default function activate(folium) {
+    if (!folium.sources) {
+        folium.log.error('需要 Folium 2.0+（Folia 0.8.0+）');
         return;
     }
 
-    const scripts = await folium.rpc.call('listScripts').catch(() => []);
     const scriptOptionsOf = (list) => list.length
         ? list.map(s => ({ value: s.file, label: L(`${s.name}${s.version ? ` v${s.version}` : ''}`, s.name) }))
-        : [{ value: '', label: L('未找到脚本（到「音源」页导入本地 .js）', 'No script found') }];
+        : [{ value: '', label: L('未找到脚本（到「汇声管理」页或命令面板导入本地 .js）', 'No script found') }];
 
     const QUALITY_OPTIONS = [
         { value: '128k', label: '128k' },
@@ -100,39 +99,9 @@ export default async function activate(folium) {
         searchWy: true, searchTx: true, searchKg: true, searchKw: true, searchMg: true, searchQs: true,
         autoSwitch: true, originalPriority: true, quality: 'flac',
     };
-    const hostSchema = (options) => [
-        { key: 'enabled', type: 'boolean', label: L('启用自定义源', 'Enable custom source'), defaultValue: true },
-        { key: 'script', type: 'select', label: L('源脚本', 'Source script'), options },
-        { key: 'searchWy', type: 'boolean', label: L('搜索包含网易云', 'Search NetEase'), defaultValue: true },
-        { key: 'searchTx', type: 'boolean', label: L('搜索包含QQ音乐', 'Search QQ Music'), defaultValue: true },
-        { key: 'searchKg', type: 'boolean', label: L('搜索包含酷狗', 'Search Kugou'), defaultValue: true },
-        { key: 'searchKw', type: 'boolean', label: L('搜索包含酷我', 'Search Kuwo'), defaultValue: true },
-        { key: 'searchMg', type: 'boolean', label: L('搜索包含咪咕', 'Search Migu'), defaultValue: true },
-        { key: 'searchQs', type: 'boolean', label: L('搜索包含汽水', 'Search Qishui'), defaultValue: true },
-        { key: 'autoSwitch', type: 'boolean', label: L('播放失败自动换源', 'Auto switch source on failure'), defaultValue: true },
-        { key: 'originalPriority', type: 'boolean', label: L('原唱优先', 'Prefer original recordings'), defaultValue: true },
-        { key: 'quality', type: 'select', label: L('首选音质', 'Preferred quality'), options: QUALITY_OPTIONS, defaultValue: 'flac' },
-    ];
 
-    // 设置不再注册宿主 settingsSections（其卡片头与外框无法去除，和模组信息重复），
-    // 改为插件页「设置」视图 + 模组存储持久化。
-    let scriptOptions = scriptOptionsOf(scripts);
-    const ownSettings = await folium.rpc.call('settingsGet').catch(() => null);
-    let savedSettings = ownSettings;
-    if (!ownSettings) {
-        // 一次性迁移：旧版宿主分区名为 settings:lx-source，临时注册读旧值后立即注销
-        try {
-            const tmp = folium.registries.settingsSections.register({
-                id: 'lx-source',
-                label: L('Polyphonia · 汇声', 'Polyphonia'),
-                settings: hostSchema(scriptOptions),
-            });
-            savedSettings = tmp.settings.get();
-            tmp.unregister();
-        } catch (e) { folium.log.error(`迁移旧设置失败：${e && e.message}`); }
-    }
-    let settingValues = { ...SETTING_DEFAULTS, ...(savedSettings || {}) };
-    if (!ownSettings) void folium.rpc.call('settingsSet', settingValues).catch(() => {});
+    let scriptOptions = scriptOptionsOf([]);
+    let settingValues = { ...SETTING_DEFAULTS };
     const settingCbs = new Set();
     const settings = {
         get: () => settingValues,
@@ -144,11 +113,20 @@ export default async function activate(folium) {
         onChange: (cb) => { settingCbs.add(cb); return () => settingCbs.delete(cb); },
     };
 
+    let status = null;
+    let initDone = false;
+    let sourceHandle = null;
+
     // 「未选择脚本」是全新安装的预期状态，记 error 会被 Folium 2 当成界面出错弹红条
     const logScriptStatus = (s) => {
         if (!s || !s.error) return;
         if (s.error === '未选择脚本') folium.log.info(`脚本加载：${s.error}`);
         else folium.log.error(`脚本加载：${s.error}`);
+    };
+    const notifySourceChanged = () => {
+        if (sourceHandle) {
+            try { sourceHandle.changed(); } catch { /* 卸载中 */ }
+        }
     };
     const onSettingsChange = () => {
         const values = settings.get();
@@ -157,7 +135,7 @@ export default async function activate(folium) {
                 status = await folium.rpc.call('reload', { script: values.script }).catch(e => ({ error: String(e) }));
                 logScriptStatus(status);
             }
-            syncProvider();
+            notifySourceChanged();
             if (uiRerender) uiRerender();
         })();
     };
@@ -169,9 +147,6 @@ export default async function activate(folium) {
         return list;
     };
 
-    let status = await folium.rpc.call('reload', { script: settings.get().script }).catch(e => ({ error: String(e) }));
-    logScriptStatus(status);
-    if (status && status.dataDir) folium.log.info(`脚本目录：${status.dataDir}`);
     const hostToast = (msg) => { try { folium.ui.toast(msg); } catch { /* 旧宿主无 ui.toast */ } };
 
     // myId = `${lxSource}:${platformMediaId}`
@@ -333,9 +308,14 @@ export default async function activate(folium) {
         return r && r.status === 'found' ? r.song : null;
     };
 
+    const artistNamesOf = (artists) => (Array.isArray(artists) ? artists : [])
+        .map(a => (typeof a === 'string' ? a : (a && a.name) || '')).filter(Boolean);
+    const albumNameOf = (album) => (typeof album === 'string' ? album : (album && album.name) || '');
+
     const buildMusicInfo = async (parsed, providerSong) => {
         const cached = songCache.get(providerSong.id);
         const chart = metaCache.get(providerSong.id);
+        const data = (providerSong && providerSong.data) || {};
         const durationMs = providerSong.durationMs || (cached && cached.song.durationMs) || 0;
         const base = chart ? {
             name: chart.name,
@@ -346,10 +326,10 @@ export default async function activate(folium) {
             picUrl: chart.picUrl || '',
         } : {
             name: providerSong.title,
-            singer: (providerSong.artists || []).join(' / '),
-            albumName: providerSong.album || '',
+            singer: artistNamesOf(providerSong.artists).join(' / '),
+            albumName: albumNameOf(providerSong.album),
             interval: Math.round(durationMs / 1000),
-            albumId: '',
+            albumId: data.albumId || '',
             picUrl: providerSong.coverUrl || '',
         };
         if (parsed.src === 'wy') {
@@ -357,21 +337,28 @@ export default async function activate(folium) {
             return { ...base, id: Number.isFinite(numeric) && String(numeric) === parsed.hostId ? numeric : parsed.hostId, songmid: parsed.hostId };
         }
         if (parsed.src === 'tx') {
-            let mid = (chart && chart.meta && chart.meta.songmid) || (cached && cached.txMid) || (/^[A-Za-z0-9]{10,}$/.test(parsed.hostId) ? parsed.hostId : null);
+            let mid = (chart && chart.meta && chart.meta.songmid) || data.songmid || (cached && cached.txMid) || (/^[A-Za-z0-9]{10,}$/.test(parsed.hostId) ? parsed.hostId : null);
             if (!mid) mid = await folium.rpc.call('txMid', { id: parsed.hostId }).catch(() => null);
-            const strMediaMid = (chart && chart.meta && chart.meta.strMediaMid) || mid || '';
-            return { ...base, songmid: mid || parsed.hostId, strMediaMid, id: parsed.hostId };
+            const strMediaMid = (chart && chart.meta && chart.meta.strMediaMid) || data.strMediaMid || mid || '';
+            return { ...base, songmid: mid || parsed.hostId, strMediaMid, id: data.songId || parsed.hostId };
         }
         if (parsed.src === 'kg') {
             const m = (chart && chart.meta) || {};
-            return { ...base, hash: parsed.hostId, album_audio_id: m.album_audio_id || '', albumAudioId: m.album_audio_id || '', mixsongid: m.audio_id || '', songmid: m.audio_id || '' };
+            return {
+                ...base,
+                hash: parsed.hostId,
+                album_audio_id: m.album_audio_id || data.album_audio_id || '',
+                albumAudioId: m.album_audio_id || data.album_audio_id || '',
+                mixsongid: m.audio_id || data.audio_id || '',
+                songmid: m.audio_id || data.audio_id || '',
+            };
         }
         if (parsed.src === 'kw') {
             return { ...base, id: parsed.hostId, songmid: parsed.hostId, hash: parsed.hostId };
         }
         if (parsed.src === 'mg') {
             const m = (chart && chart.meta) || {};
-            return { ...base, id: parsed.hostId, songmid: parsed.hostId, copyrightId: m.copyrightId || '', meta: m };
+            return { ...base, id: parsed.hostId, songmid: parsed.hostId, copyrightId: m.copyrightId || data.copyrightId || '', meta: m };
         }
         if (parsed.src === 'qs') {
             return { ...base, id: parsed.hostId, songmid: parsed.hostId, interval: String(base.interval || '') };
@@ -379,8 +366,9 @@ export default async function activate(folium) {
         return { ...base, id: parsed.hostId };
     };
 
-    const pickQuality = (src) => {
-        const wanted = String(settings.get().quality || 'flac');
+    const FOLIA_QUALITY_MAP = { standard: '128k', high: '320k', ultra: 'flac', lossless: 'flac', hires: 'hires' };
+    const pickQuality = (src, hostQuality) => {
+        const wanted = String((hostQuality && FOLIA_QUALITY_MAP[hostQuality]) || settings.get().quality || 'flac');
         const supported = (status && status.sources && status.sources[src] && status.sources[src].qualitys) || [];
         const start = Math.max(0, QUALITY_CHAIN.indexOf(wanted));
         for (let i = start; i < QUALITY_CHAIN.length; i++) {
@@ -389,11 +377,11 @@ export default async function activate(folium) {
         return supported[0] || '128k';
     };
 
-    const requestUrl = async (src, providerSong) => {
+    const requestUrl = async (src, providerSong, hostQuality) => {
         const parsed = splitId(providerSong.id);
         const url = await folium.rpc.call('musicUrl', {
             source: src,
-            type: pickQuality(src),
+            type: pickQuality(src, hostQuality),
             musicInfo: await buildMusicInfo(parsed, providerSong),
         });
         return url || null;
@@ -405,7 +393,7 @@ export default async function activate(folium) {
         .replace(/\s+(?:live|现场版?|dj版?|remix|cover)$/i, '').trim();
     const findAlternative = async (failedSrc, song) => {
         const title = song.title || (metaCache.get(song.id) || {}).name || '';
-        const artists = song.artists || [];
+        const artists = artistNamesOf(song.artists);
         if (!title) return null;
         const searchTitle = baseTitleForSearch(title) || title;
         const q = `${searchTitle} ${artists[0] || ''}`.trim();
@@ -521,98 +509,835 @@ export default async function activate(folium) {
         return { items, hasMore, filteredCount: session.filteredCount, demotedCount: session.demotedCount, filterReasons: { ...session.filterReasons } };
     };
 
-    const providerDef = {
+    // ---- Folium v2 音源数据转换与本地曲库/探索/电台/收藏能力 ----
+    let listsGetter = null, listsSync = null;
+    const readLists = async () => {
+        if (listsGetter) {
+            const cur = listsGetter();
+            if (Array.isArray(cur) && cur.length) return cur;
+        }
+        const v = await folium.rpc.call('myLists').catch(() => []);
+        return Array.isArray(v) ? v : [];
+    };
+    const refreshLists = async () => {
+        const v = await folium.rpc.call('myLists').catch(() => []);
+        const lists = Array.isArray(v) ? v : [];
+        if (listsSync) listsSync(lists);
+        return lists;
+    };
+    const shownTotalOf = (item) => Array.isArray(item.songs) ? (item.total || 0)
+        : Math.max(0, (item.total || 0) - (item.removed || []).length) + (item.added || []).length;
+
+    const toSourceSong = (providerSong) => {
+        if (!providerSong || !providerSong.id) return null;
+        const parsed = splitId(providerSong.id);
+        const src = parsed ? parsed.src : 'wy';
+        const meta = metaCache.get(providerSong.id);
+        const cached = songCache.get(providerSong.id);
+        const artists = artistNamesOf(providerSong.artists).map((name, idx) => ({
+            id: `${src}:ar:${idx}:${name}`,
+            name,
+            ref: false,
+        }));
+        const albumName = albumNameOf(providerSong.album);
+        const albumId = (meta && meta.albumId) || (providerSong.data && providerSong.data.albumId) || '';
+        const album = albumName ? {
+            id: albumId ? `${src}:a:${albumId}` : `${src}:a:name:${albumName}`,
+            name: albumName,
+            ref: Boolean(albumId),
+            ...(providerSong.coverUrl ? { coverUrl: providerSong.coverUrl } : {}),
+        } : undefined;
+        const data = { src };
+        if (albumId) data.albumId = String(albumId);
+        const txMid = (meta && meta.meta && meta.meta.songmid) || (cached && cached.txMid) || (providerSong.data && providerSong.data.songmid);
+        if (txMid) data.songmid = String(txMid);
+        const strMediaMid = (meta && meta.meta && meta.meta.strMediaMid) || (providerSong.data && providerSong.data.strMediaMid);
+        if (strMediaMid) data.strMediaMid = String(strMediaMid);
+        if (meta && meta.meta && meta.meta.album_audio_id) data.album_audio_id = String(meta.meta.album_audio_id);
+        if (meta && meta.meta && meta.meta.audio_id) data.audio_id = String(meta.meta.audio_id);
+        if (meta && meta.meta && meta.meta.copyrightId) data.copyrightId = String(meta.meta.copyrightId);
+        if (providerSong.data && providerSong.data.songId) data.songId = String(providerSong.data.songId);
+        return {
+            id: String(providerSong.id),
+            title: String(providerSong.title || ''),
+            artists,
+            ...(album ? { album } : {}),
+            ...(providerSong.durationMs ? { durationMs: providerSong.durationMs } : {}),
+            ...(providerSong.coverUrl ? { coverUrl: providerSong.coverUrl } : {}),
+            data,
+        };
+    };
+
+    const rawSongToSourceSong = (src, s) => toSourceSong(platformToProviderSong(src, s));
+
+    const sourceSongToRaw = (songOrId) => {
+        const id = typeof songOrId === 'string' ? songOrId : (songOrId && songOrId.id);
+        if (!id) return null;
+        const parsed = splitId(id);
+        if (!parsed || !PLATFORMS[parsed.src]) return null;
+        const cached = metaCache.get(id);
+        if (cached) return { ...cached, source: parsed.src };
+        const obj = typeof songOrId === 'object' && songOrId ? songOrId : (songCache.get(id) && songCache.get(id).song);
+        return {
+            id: parsed.hostId,
+            name: (obj && obj.title) || parsed.hostId,
+            singer: artistNamesOf(obj && obj.artists).join(' / '),
+            picUrl: (obj && obj.coverUrl) || '',
+            intervalSec: obj && obj.durationMs ? Math.round(obj.durationMs / 1000) : 0,
+            albumName: albumNameOf(obj && obj.album),
+            source: parsed.src,
+        };
+    };
+
+    const HOST_TO_LX = { netease: 'wy', qq: 'tx', kugou: 'kg' };
+    const collectionCache = new Map();
+    const rememberCollection = (col) => {
+        if (col && col.id) {
+            collectionCache.set(col.id, col);
+            if (collectionCache.size > 400) collectionCache.delete(collectionCache.keys().next().value);
+        }
+        return col;
+    };
+
+    const myEntryToCollection = (entry) => {
+        const isAlbum = entry.kind === 'album';
+        const firstPic = Array.isArray(entry.songs) && entry.songs[0] ? entry.songs[0].picUrl : '';
+        return rememberCollection({
+            id: `my:${entry.key}`,
+            type: isAlbum ? 'album' : 'playlist',
+            name: entry.name || entry.id,
+            ...(entry.picUrl || firstPic ? { coverUrl: entry.picUrl || firstPic } : {}),
+            trackCount: shownTotalOf(entry),
+            isOwned: ['like', 'local', 'merged'].includes(entry.kind),
+            isLiked: true,
+            ...(entry.addedAt ? { updatedAt: entry.addedAt } : {}),
+            data: { myKey: entry.key, kind: entry.kind, source: entry.source, rawId: entry.id },
+        });
+    };
+
+    const resolveCollectionSongs = async (id) => {
+        const sid = String(id || '');
+        if (sid.startsWith('my:')) {
+            const key = sid.slice(3);
+            const lists = await readLists();
+            const entry = lists.find(x => x.key === key);
+            if (!entry) return { songs: [], collection: null };
+            if (Array.isArray(entry.songs)) {
+                const songs = entry.songs.map(s => rawSongToSourceSong(s.source || 'wy', s)).filter(Boolean);
+                return { songs, collection: myEntryToCollection(entry) };
+            }
+            const r = await folium.rpc.call('discoverSongs', { source: entry.source, kind: entry.kind, id: entry.id }).catch(() => ({ songs: [] }));
+            const rem = new Set(Array.isArray(entry.removed) ? entry.removed : []);
+            const base = (r.songs || []).filter(s => !rem.has(`${entry.source}:${s.id}`));
+            const have = new Set(base.map(s => `${entry.source}:${s.id}`));
+            for (const s of Array.isArray(entry.added) ? entry.added : []) {
+                const k = `${s.source}:${s.id}`;
+                if (!have.has(k)) { have.add(k); base.push(s); }
+            }
+            const songs = base.map(s => rawSongToSourceSong(s.source || entry.source, s)).filter(Boolean);
+            return { songs, collection: myEntryToCollection(entry) };
+        }
+        if (sid.startsWith('chart:')) {
+            const rest = sid.slice(6);
+            const idx = rest.indexOf(':');
+            if (idx <= 0) return { songs: [], collection: null };
+            const src = rest.slice(0, idx), boardId = rest.slice(idx + 1);
+            const r = await folium.rpc.call('chartSongs', { source: src, boardId }).catch(() => ({ songs: [] }));
+            const songs = (r.songs || []).map(s => rawSongToSourceSong(src, s)).filter(Boolean);
+            return { songs, collection: collectionCache.get(sid) || null };
+        }
+        if (sid.startsWith('discover:')) {
+            const parts = sid.split(':');
+            if (parts.length < 4) return { songs: [], collection: null };
+            const src = parts[1], kind = parts[2], rawId = parts.slice(3).join(':');
+            const r = await folium.rpc.call('discoverSongs', { source: src, kind, id: rawId }).catch(() => ({ songs: [] }));
+            const songs = (r.songs || []).map(s => rawSongToSourceSong(src, s)).filter(Boolean);
+            const cached = collectionCache.get(sid);
+            const col = cached ? { ...cached, trackCount: songs.length || cached.trackCount } : rememberCollection({
+                id: sid,
+                type: kind === 'album' ? 'album' : 'playlist',
+                name: (r.info && r.info.name) || rawId,
+                ...(r.info && r.info.picUrl ? { coverUrl: r.info.picUrl } : {}),
+                ...(r.info && r.info.desc ? { description: r.info.desc } : {}),
+                trackCount: songs.length,
+                data: { source: src, kind, rawId },
+            });
+            return { songs, collection: col };
+        }
+        const mAlbum = /^([a-z]+):a:(.+)$/.exec(sid);
+        if (mAlbum && PLATFORMS[mAlbum[1]] && !mAlbum[2].startsWith('name:')) {
+            const src = mAlbum[1], rawId = mAlbum[2];
+            const r = await folium.rpc.call('discoverSongs', { source: src, kind: 'album', id: rawId }).catch(() => ({ songs: [] }));
+            const songs = (r.songs || []).map(s => rawSongToSourceSong(src, s)).filter(Boolean);
+            const col = rememberCollection({
+                id: sid,
+                type: 'album',
+                name: (r.info && r.info.name) || rawId,
+                ...(r.info && r.info.picUrl ? { coverUrl: r.info.picUrl } : {}),
+                ...(r.info && r.info.desc ? { description: r.info.desc } : {}),
+                trackCount: songs.length,
+                data: { source: src, kind: 'album', rawId },
+            });
+            return { songs, collection: col };
+        }
+        return { songs: [], collection: collectionCache.get(sid) || null };
+    };
+
+    const pageSlice = (all, limit, offset) => {
+        const off = Math.max(0, Number(offset) || 0);
+        const lim = Math.max(1, Number(limit) || 50);
+        const items = all.slice(off, off + lim);
+        return { items, total: all.length, hasMore: off + items.length < all.length, nextOffset: off + items.length };
+    };
+
+    let readyPromise = Promise.resolve();
+
+    const getSongById = async (id) => {
+        await readyPromise;
+        const cached = songCache.get(id);
+        if (cached) return toSourceSong(cached.song);
+        const parsed = splitId(id);
+        if (!parsed || !PLATFORMS[parsed.src]) return null;
+        const hostSong = await resolveHostSong(parsed);
+        if (hostSong) return toSourceSong(toProviderSong(parsed.src, hostSong));
+        const lists = await readLists();
+        for (const entry of lists) {
+            const pool = [...(entry.songs || []), ...(entry.added || [])];
+            const hit = pool.find(s => `${s.source || entry.source}:${s.id}` === id);
+            if (hit) return rawSongToSourceSong(hit.source || parsed.src, hit);
+        }
+        return null;
+    };
+
+    const discoveryCache = new Map();
+    const cachedDiscover = (cacheKey, ttlMs, loader) => {
+        const hit = discoveryCache.get(cacheKey);
+        if (hit && Date.now() - hit.at < ttlMs) return hit.promise;
+        const promise = Promise.resolve().then(loader).catch(() => []);
+        discoveryCache.set(cacheKey, { at: Date.now(), promise });
+        return promise;
+    };
+
+    const albumArtistsOf = (src, item) => {
+        const raw = (item && (item.singer || item.desc)) || '';
+        const names = splitArtistNames(raw);
+        return names.length ? names.map((n, i) => ({ id: `${src}:ar:${i}:${n}`, name: n, ref: false })) : undefined;
+    };
+    const albumPublishedAtOf = (item) => {
+        const tag = String((item && item.tag) || '').trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(tag)) return undefined;
+        const ms = Date.parse(tag);
+        return Number.isFinite(ms) ? ms : undefined;
+    };
+
+    const fetchPlatformAlbums = () => {
+        const srcs = enabledSrcs();
+        return cachedDiscover(`alb:${srcs.join(',')}`, 10 * 60 * 1000, async () => {
+            const out = [], seen = new Set();
+            const batches = await Promise.all(srcs.map(async (src) => {
+                const r = await folium.rpc.call('discoverLists', { source: src, kind: 'album', cat: '', page: 1 }).catch(() => null);
+                return ((r && r.items) || []).slice(0, 12).map(item => ({ src, item }));
+            }));
+            for (const { src, item } of batches.flat()) {
+                const id = `discover:${src}:album:${item.id}`;
+                if (seen.has(id)) continue;
+                seen.add(id);
+                const artists = albumArtistsOf(src, item);
+                const publishedAt = albumPublishedAtOf(item);
+                out.push(rememberCollection({
+                    id,
+                    type: 'album',
+                    name: item.name || String(item.id),
+                    ...(item.picUrl ? { coverUrl: item.picUrl } : {}),
+                    ...(artists ? { artists } : {}),
+                    ...(publishedAt ? { publishedAt } : {}),
+                    ...(item.total ? { trackCount: Number(item.total) || undefined } : {}),
+                    description: `${PLATFORMS[src].label} · 专辑`,
+                    data: { source: src, kind: 'album', rawId: String(item.id) },
+                }));
+            }
+            return out;
+        });
+    };
+
+    const sourceDef = {
         id: 'lx',
-        displayName: 'Polyphonia · 汇声',
-        shortName: '汇声',
-        search: mergedSearch,
-        getSong: async (id) => {
-            const cached = songCache.get(id);
-            if (cached) return cached.song;
-            const parsed = splitId(id);
-            if (!parsed) return null;
-            const hostSong = await resolveHostSong(parsed);
-            return hostSong ? toProviderSong(parsed.src, hostSong) : null;
+        displayName: L('Polyphonia · 汇声', 'Polyphonia'),
+        shortName: L('汇声', 'Polyphonia'),
+        mark: { letter: '汇', color: '#4f8ef7' },
+        getAvailability: () => {
+            if (!initDone) return { configured: true };
+            if (!settings.get().enabled) {
+                return { configured: false, reason: 'not-configured', message: L('已在插件设置中停用汇声自定义源', 'Polyphonia custom source is disabled in settings') };
+            }
+            return { configured: true };
         },
-        getAudioUrl: async (song) => {
-            if (!settings.get().enabled) return null;
-            const parsed = splitId(song.id);
-            if (!parsed || !PLATFORMS[parsed.src]) return null;
-            try {
-                const url = await requestUrl(parsed.src, song);
-                if (url) return { url };
-            } catch (e) {
-                folium.log.error(`解析 ${PLATFORMS[parsed.src].short}「${song.title}」失败：${e && e.message}`);
-            }
-            if (settings.get().autoSwitch !== false) {
-                const alt = await findAlternative(parsed.src, song).catch(() => null);
-                if (alt) return { url: alt };
-            }
-            return null;
-        },
-        getLyrics: async (song) => {
-            const parsed = splitId(song.id);
-            if (!parsed) return null;
-            if (!PLATFORMS[parsed.src].host) {
-                try {
-                    const r = await folium.rpc.call('platformLyric', { source: parsed.src, musicInfo: await buildMusicInfo(parsed, song) });
-                    if (r && r.lrc) return { main: { format: 'lrc', text: r.lrc, ...(r.tlyric ? { translationText: r.tlyric } : {}) } };
-                } catch { /* 无歌词 */ }
-                return null;
-            }
-            let hostSong = (songCache.get(song.id) || {}).hostSong || null;
-            if (!hostSong) {
-                hostSong = await resolveHostSong(parsed);
-                if (!hostSong) return null;
-                const cached = songCache.get(song.id);
-                if (cached) cached.hostSong = hostSong;
-            }
-            const lyrics = await folium.omni.getLyrics(hostSong).catch(() => null);
-            if (!lyrics) return null;
-            if (lyrics.isPureMusic) return { isPureMusic: true };
-            const lines = lyrics.lines || [];
-            if (!lines.length) return null;
-            const text = lines.map(l => `${lrcTime(l.startTime)}${l.fullText}`).join('\n');
-            const translated = lines.filter(l => l.translation);
-            const romanized = lines.filter(l => l.romanization);
-            return {
-                main: {
-                    format: 'lrc',
-                    text,
-                    ...(translated.length ? { translationText: translated.map(l => `${lrcTime(l.startTime)}${l.translation}`).join('\n') } : {}),
-                    ...(romanized.length ? { romanizationText: romanized.map(l => `${lrcTime(l.startTime)}${l.romanization}`).join('\n') } : {}),
+        capabilities: {
+            'search@1': {
+                searchSongs: async (query, limit, offset) => {
+                    await readyPromise;
+                    const r = await mergedSearch(query, { limit, offset });
+                    const items = (r.items || []).map(toSourceSong).filter(Boolean);
+                    return { items, hasMore: Boolean(r.hasMore), nextOffset: Math.max(0, Number(offset) || 0) + items.length };
                 },
-            };
+                searchPlaylists: async (query, limit, offset) => {
+                    await readyPromise;
+                    const q = String(query || '').trim();
+                    if (!q || !enabledSrcs().includes('qs')) return { items: [], hasMore: false, nextOffset: offset };
+                    const page = Math.floor(Math.max(0, Number(offset) || 0) / Math.max(1, Number(limit) || 20)) + 1;
+                    const r = await folium.rpc.call('discoverLists', { source: 'qs', kind: 'playlist', cat: q, page }).catch(() => null);
+                    const items = ((r && r.items) || []).map(item => rememberCollection({
+                        id: `discover:qs:playlist:${item.id}`,
+                        type: 'playlist',
+                        name: item.name || String(item.id),
+                        ...(item.picUrl ? { coverUrl: item.picUrl } : {}),
+                        ...(item.total ? { trackCount: Number(item.total) || undefined } : {}),
+                        data: { source: 'qs', kind: 'playlist', rawId: String(item.id) },
+                    }));
+                    return { items, hasMore: Boolean(r && r.hasMore), nextOffset: Math.max(0, Number(offset) || 0) + items.length };
+                },
+            },
+            'songs@1': {
+                getSong: getSongById,
+                getSongs: async (ids) => Promise.all((ids || []).map(getSongById)),
+                get counterpartSources() {
+                    const enabled = new Set(enabledSrcs());
+                    const supported = (status && status.sources) || null;
+                    return Object.keys(HOST_TO_LX).filter(hostId => {
+                        const lx = HOST_TO_LX[hostId];
+                        if (!enabled.has(lx)) return false;
+                        if (supported && !supported[lx]) return false;
+                        return true;
+                    });
+                },
+                getCounterparts: async (foreignSongs) => {
+                    await readyPromise;
+                    const enabled = new Set(enabledSrcs());
+                    const supported = (status && status.sources) || null;
+                    return (foreignSongs || []).map(fs => {
+                        const lx = HOST_TO_LX[fs.sourceId];
+                        if (!lx || !enabled.has(lx)) return null;
+                        if (supported && !supported[lx]) return null;
+                        const rawId = lx === 'kg' ? String(fs.id || '').toLowerCase() : String(fs.id || '');
+                        if (!rawId) return null;
+                        const id = `${lx}:${rawId}`;
+                        const artists = (fs.artists || []).map((name, idx) => ({ id: `${lx}:ar:${idx}:${name}`, name, ref: false }));
+                        const data = { src: lx };
+                        if (lx === 'tx') {
+                            if (/^[A-Za-z0-9]{10,}$/.test(rawId)) data.songmid = rawId;
+                            if (fs.publicId) data.songId = String(fs.publicId);
+                        }
+                        return {
+                            id,
+                            title: fs.title || '',
+                            artists,
+                            ...(fs.album ? { album: { id: `${lx}:a:name:${fs.album}`, name: fs.album, ref: false } } : {}),
+                            ...(fs.durationMs ? { durationMs: fs.durationMs } : {}),
+                            ...(fs.coverUrl ? { coverUrl: fs.coverUrl } : {}),
+                            data,
+                        };
+                    });
+                },
+            },
+            'playback.audio@1': {
+                audioQualityLevels: ['standard', 'high', 'lossless', 'hires'],
+                getAudioSource: async (song, quality) => {
+                    await readyPromise;
+                    if (!settings.get().enabled) {
+                        throw folium.sources.error('unavailable', '汇声自定义源未启用');
+                    }
+                    if (!status || !status.ready) {
+                        throw folium.sources.error('unavailable', '未导入自定义音源脚本，请通过命令面板或「汇声管理」页导入 .js 脚本');
+                    }
+                    const parsed = splitId(song.id);
+                    if (!parsed || !PLATFORMS[parsed.src]) return null;
+                    try {
+                        const url = await requestUrl(parsed.src, song, quality);
+                        if (url) return { url };
+                    } catch (e) {
+                        folium.log.error(`解析 ${PLATFORMS[parsed.src].short}「${song.title}」失败：${e && e.message}`);
+                    }
+                    if (settings.get().autoSwitch !== false) {
+                        const alt = await findAlternative(parsed.src, song).catch(() => null);
+                        if (alt) return { url: alt };
+                    }
+                    return null;
+                },
+            },
+            'lyrics@1': {
+                getLyrics: async (song) => {
+                    await readyPromise;
+                    const parsed = splitId(song.id);
+                    if (!parsed || !PLATFORMS[parsed.src]) return null;
+                    if (!PLATFORMS[parsed.src].host) {
+                        try {
+                            const r = await folium.rpc.call('platformLyric', { source: parsed.src, musicInfo: await buildMusicInfo(parsed, song) });
+                            if (r && r.lrc) return { main: { format: 'lrc', text: r.lrc, ...(r.tlyric ? { translationText: r.tlyric } : {}) } };
+                        } catch { /* 无歌词 */ }
+                        return null;
+                    }
+                    let hostSong = (songCache.get(song.id) || {}).hostSong || null;
+                    if (!hostSong) {
+                        hostSong = await resolveHostSong(parsed);
+                        if (!hostSong) return null;
+                        const cached = songCache.get(song.id);
+                        if (cached) cached.hostSong = hostSong;
+                    }
+                    const lyrics = await folium.omni.getLyrics(hostSong).catch(() => null);
+                    if (!lyrics) return null;
+                    if (lyrics.isPureMusic) return { isPureMusic: true };
+                    const lines = lyrics.lines || [];
+                    if (!lines.length) return null;
+                    const text = lines.map(l => `${lrcTime(l.startTime)}${l.fullText}`).join('\n');
+                    const translated = lines.filter(l => l.translation);
+                    const romanized = lines.filter(l => l.romanization);
+                    return {
+                        main: {
+                            format: 'lrc',
+                            text,
+                            ...(translated.length ? { translationText: translated.map(l => `${lrcTime(l.startTime)}${l.translation}`).join('\n') } : {}),
+                            ...(romanized.length ? { romanizationText: romanized.map(l => `${lrcTime(l.startTime)}${l.romanization}`).join('\n') } : {}),
+                        },
+                    };
+                },
+            },
+            'auth@1': {
+                getLoginStatus: async () => {
+                    await readyPromise;
+                    if (!settings.get().enabled) return null;
+                    const suffix = status && status.ready
+                        ? (status.scriptName || status.scriptFile || '已就绪')
+                        : '未导入脚本';
+                    return {
+                        id: 'polyphonia-local',
+                        nickname: `汇声 · ${suffix}`,
+                    };
+                },
+                logout: async () => {
+                    hostToast('汇声使用本地虚拟会话，如需停用请前往「设置 → 音源」');
+                },
+            },
+            'library@1': {
+                getUserPlaylists: async (_userId, limit, offset) => {
+                    await readyPromise;
+                    await folium.rpc.call('ensureLikeList').catch(() => null);
+                    const lists = await readLists();
+                    const own = lists.filter(x => x.kind !== 'album');
+                    own.sort((a, b) => (a.kind === 'like' ? -1 : b.kind === 'like' ? 1 : 0));
+                    return pageSlice(own.map(myEntryToCollection), limit, offset);
+                },
+                getUserAlbums: async (_userId, limit, offset) => {
+                    await readyPromise;
+                    const [lists, platformAlbums] = await Promise.all([
+                        readLists(),
+                        fetchPlatformAlbums(),
+                    ]);
+                    const own = lists.filter(x => x.kind === 'album');
+                    const ownKeys = new Set(own.map(x => `${x.source}:album:${x.id}`));
+                    const merged = [
+                        ...own.map(myEntryToCollection),
+                        ...platformAlbums.filter(c => !ownKeys.has(`${c.data.source}:album:${c.data.rawId}`)),
+                    ];
+                    return pageSlice(merged, limit, offset);
+                },
+                getLikedSongIds: async () => {
+                    await readyPromise;
+                    const lists = await readLists();
+                    const like = lists.find(x => x.kind === 'like');
+                    const ids = (like && Array.isArray(like.songs) ? like.songs : []).map(s => `${s.source}:${s.id}`);
+                    return { ids, whole: true };
+                },
+                getLikedSongCount: async () => {
+                    await readyPromise;
+                    const lists = await readLists();
+                    const like = lists.find(x => x.kind === 'like');
+                    return like && Array.isArray(like.songs) ? like.songs.length : 0;
+                },
+                areSongsLiked: async (ids) => {
+                    await readyPromise;
+                    const lists = await readLists();
+                    const like = lists.find(x => x.kind === 'like');
+                    const set = new Set((like && Array.isArray(like.songs) ? like.songs : []).map(s => `${s.source}:${s.id}`));
+                    const out = {};
+                    for (const id of ids || []) out[id] = set.has(String(id));
+                    return out;
+                },
+            },
+            'catalog@1': {
+                canResolveSongCatalogRefs: (song) => Boolean(song && song.album && song.album.ref),
+                resolveSongCatalogRefs: async (song) => song,
+                getPlaylistTracks: async (id, limit, offset) => {
+                    await readyPromise;
+                    const { songs } = await resolveCollectionSongs(id);
+                    return pageSlice(songs, limit, offset);
+                },
+                getPlaylistDetail: async (id, collection) => {
+                    await readyPromise;
+                    if (collection) return collection;
+                    const { collection: col } = await resolveCollectionSongs(id);
+                    return col;
+                },
+                getAlbumTracks: async (id, limit = 50, offset = 0) => {
+                    await readyPromise;
+                    const { songs } = await resolveCollectionSongs(id);
+                    return pageSlice(songs, limit, offset);
+                },
+                getAlbumDetail: async (id, collection) => {
+                    await readyPromise;
+                    if (collection) return collection;
+                    const { collection: col } = await resolveCollectionSongs(id);
+                    return col;
+                },
+                getSubscriptionStatus: async (type, id) => {
+                    await readyPromise;
+                    const sid = String(id || '');
+                    if (sid.startsWith('my:')) return true;
+                    const lists = await readLists();
+                    if (sid.startsWith('discover:')) {
+                        const parts = sid.split(':');
+                        const key = `${parts[1]}:${parts[2] === 'album' ? 'album' : 'playlist'}:${parts.slice(3).join(':')}`;
+                        return lists.some(x => x.key === key);
+                    }
+                    const mAlbum = /^([a-z]+):a:(.+)$/.exec(sid);
+                    if (mAlbum && type === 'album') {
+                        return lists.some(x => x.key === `${mAlbum[1]}:album:${mAlbum[2]}`);
+                    }
+                    return false;
+                },
+            },
+            'explore@1': {
+                getFeed: async (cursor) => {
+                    await readyPromise;
+                    const srcs = enabledSrcs();
+                    if (!srcs.length) return { sections: [] };
+                    const pageIdx = Math.max(0, Number(cursor) || 0);
+                    const batchSize = 2;
+                    const batch = srcs.slice(pageIdx * batchSize, (pageIdx + 1) * batchSize);
+                    if (!batch.length) return { sections: [] };
+                    const sections = [];
+                    await Promise.all(batch.map(async (src) => {
+                        const label = PLATFORMS[src].label;
+                        const plCat = src === 'qs' ? '热门' : '';
+                        const [boards, rcm, pls, alb, feed] = await Promise.all([
+                            folium.rpc.call('chartLists', { source: src }).catch(() => []),
+                            folium.rpc.call('discoverLists', { source: src, kind: 'recommend', cat: '', page: 1 }).catch(() => null),
+                            folium.rpc.call('discoverLists', { source: src, kind: 'playlist', cat: plCat, page: 1 }).catch(() => null),
+                            folium.rpc.call('discoverLists', { source: src, kind: 'album', cat: '', page: 1 }).catch(() => null),
+                            src === 'qs' ? folium.rpc.call('qsFeed', { count: 24 }).catch(() => null) : Promise.resolve(null),
+                        ]);
+                        const toPlaylistItem = (item) => ({
+                            kind: 'collection',
+                            collection: rememberCollection({
+                                id: `discover:${src}:playlist:${item.id}`,
+                                type: 'playlist',
+                                name: item.name || String(item.id),
+                                ...(item.picUrl ? { coverUrl: item.picUrl } : {}),
+                                ...(item.total ? { trackCount: Number(item.total) || undefined } : {}),
+                                ...(item.playCount ? { playCount: Number(item.playCount) || undefined } : {}),
+                                data: { source: src, kind: 'playlist', rawId: String(item.id) },
+                            }),
+                        });
+                        const toAlbumItem = (item) => {
+                            const artists = albumArtistsOf(src, item);
+                            const publishedAt = albumPublishedAtOf(item);
+                            return {
+                                kind: 'collection',
+                                collection: rememberCollection({
+                                    id: `discover:${src}:album:${item.id}`,
+                                    type: 'album',
+                                    name: item.name || String(item.id),
+                                    ...(item.picUrl ? { coverUrl: item.picUrl } : {}),
+                                    ...(artists ? { artists } : {}),
+                                    ...(publishedAt ? { publishedAt } : {}),
+                                    ...(item.total ? { trackCount: Number(item.total) || undefined } : {}),
+                                    data: { source: src, kind: 'album', rawId: String(item.id) },
+                                }),
+                            };
+                        };
+                        if (Array.isArray(boards) && boards.length) {
+                            sections.push({
+                                id: `${src}:charts`,
+                                title: `${label} · 排行榜`,
+                                items: boards.slice(0, 20).map(b => ({
+                                    kind: 'collection',
+                                    collection: rememberCollection({
+                                        id: `chart:${src}:${b.id}`,
+                                        type: 'playlist',
+                                        name: b.name || String(b.id),
+                                        ...(b.picUrl ? { coverUrl: b.picUrl } : {}),
+                                        ...(b.updateFreq ? { description: b.updateFreq } : {}),
+                                        data: { source: src, boardId: String(b.id) },
+                                    }),
+                                })),
+                            });
+                        }
+                        const rcmIds = new Set();
+                        if (rcm && Array.isArray(rcm.items) && rcm.items.length) {
+                            for (const item of rcm.items) rcmIds.add(String(item.id));
+                            sections.push({
+                                id: `${src}:recommend`,
+                                title: `${label} · 推荐歌单`,
+                                items: rcm.items.slice(0, 18).map(toPlaylistItem),
+                                ...(rcm.hasMore ? { moreCursor: `discover:${src}:recommend::2` } : {}),
+                            });
+                        }
+                        if (pls && Array.isArray(pls.items) && pls.items.length) {
+                            const uniquePls = pls.items.filter(item => !rcmIds.has(String(item.id)));
+                            if (uniquePls.length) {
+                                sections.push({
+                                    id: `${src}:playlist`,
+                                    title: `${label} · 热门歌单`,
+                                    items: uniquePls.slice(0, 18).map(toPlaylistItem),
+                                    ...(pls.hasMore ? { moreCursor: `discover:${src}:playlist:${encodeURIComponent(plCat)}:2` } : {}),
+                                });
+                            }
+                        }
+                        if (alb && Array.isArray(alb.items) && alb.items.length) {
+                            sections.push({
+                                id: `${src}:album`,
+                                title: `${label} · 热门专辑`,
+                                items: alb.items.slice(0, 18).map(toAlbumItem),
+                                ...(alb.hasMore ? { moreCursor: `discover:${src}:album::2` } : {}),
+                            });
+                        }
+                        if (feed && Array.isArray(feed.songs) && feed.songs.length) {
+                            sections.push({
+                                id: 'qs:feed',
+                                title: `${label} · 推荐歌曲`,
+                                changesWithRead: true,
+                                items: feed.songs.slice(0, 24).map(s => ({
+                                    kind: 'song',
+                                    song: rawSongToSourceSong('qs', s),
+                                })).filter(x => x.song),
+                            });
+                        }
+                    }));
+                    const nextStart = (pageIdx + 1) * batchSize;
+                    return {
+                        sections,
+                        ...(nextStart < srcs.length ? { nextCursor: String(pageIdx + 1) } : {}),
+                        refreshReadsAnew: true,
+                    };
+                },
+                getSectionItems: async (cursor) => {
+                    await readyPromise;
+                    const parts = String(cursor || '').split(':');
+                    if (parts[0] !== 'discover' || parts.length < 5) return { items: [] };
+                    const src = parts[1], kind = parts[2], cat = decodeURIComponent(parts[3] || ''), page = Math.max(1, Number(parts[4]) || 2);
+                    const r = await folium.rpc.call('discoverLists', { source: src, kind, cat, page }).catch(() => null);
+                    if (!r || !Array.isArray(r.items) || !r.items.length) return { items: [] };
+                    const isAlbum = kind === 'album';
+                    const items = r.items.map(item => {
+                        const artists = isAlbum ? albumArtistsOf(src, item) : undefined;
+                        const publishedAt = isAlbum ? albumPublishedAtOf(item) : undefined;
+                        return {
+                            kind: 'collection',
+                            collection: rememberCollection({
+                                id: `discover:${src}:${isAlbum ? 'album' : 'playlist'}:${item.id}`,
+                                type: isAlbum ? 'album' : 'playlist',
+                                name: item.name || String(item.id),
+                                ...(item.picUrl ? { coverUrl: item.picUrl } : {}),
+                                ...(artists ? { artists } : {}),
+                                ...(publishedAt ? { publishedAt } : {}),
+                                ...(item.total ? { trackCount: Number(item.total) || undefined } : {}),
+                                data: { source: src, kind: isAlbum ? 'album' : 'playlist', rawId: String(item.id) },
+                            }),
+                        };
+                    });
+                    return {
+                        items,
+                        ...(r.hasMore ? { moreCursor: `discover:${src}:${kind}:${encodeURIComponent(cat)}:${page + 1}` } : {}),
+                    };
+                },
+            },
+            'recommendations@1': {
+                getDailySongs: async () => {
+                    await readyPromise;
+                    const srcs = enabledSrcs();
+                    if (!srcs.length) return [];
+                    if (srcs.includes('qs')) {
+                        const r = await folium.rpc.call('qsFeed', { count: 30 }).catch(() => null);
+                        if (r && Array.isArray(r.songs) && r.songs.length) {
+                            return r.songs.map(s => rawSongToSourceSong('qs', s)).filter(Boolean);
+                        }
+                    }
+                    const src = srcs[0];
+                    const boards = await folium.rpc.call('chartLists', { source: src }).catch(() => []);
+                    if (!Array.isArray(boards) || !boards.length) return [];
+                    const r = await folium.rpc.call('chartSongs', { source: src, boardId: String(boards[0].id) }).catch(() => ({ songs: [] }));
+                    return (r.songs || []).slice(0, 30).map(s => rawSongToSourceSong(src, s)).filter(Boolean);
+                },
+                getPersonalFm: async () => {
+                    await readyPromise;
+                    const srcs = enabledSrcs();
+                    if (!srcs.length) return [];
+                    if (srcs.includes('qs')) {
+                        const r = await folium.rpc.call('qsFeed', { count: 20 }).catch(() => null);
+                        if (r && Array.isArray(r.songs) && r.songs.length) {
+                            return r.songs.map(s => rawSongToSourceSong('qs', s)).filter(Boolean);
+                        }
+                    }
+                    const src = srcs[Math.floor(Math.random() * srcs.length)];
+                    const boards = await folium.rpc.call('chartLists', { source: src }).catch(() => []);
+                    if (!Array.isArray(boards) || !boards.length) return [];
+                    const pick = boards[Math.floor(Math.random() * Math.min(boards.length, 5))];
+                    const r = await folium.rpc.call('chartSongs', { source: src, boardId: String(pick.id) }).catch(() => ({ songs: [] }));
+                    const pool = (r.songs || []).slice(0, 60);
+                    for (let i = pool.length - 1; i > 0; i--) {
+                        const j = Math.floor(Math.random() * (i + 1));
+                        [pool[i], pool[j]] = [pool[j], pool[i]];
+                    }
+                    return pool.slice(0, 15).map(s => rawSongToSourceSong(src, s)).filter(Boolean);
+                },
+                getRecommendedCollections: async (limit = 16) => {
+                    await readyPromise;
+                    const srcs = enabledSrcs().slice(0, 3);
+                    const out = [];
+                    for (const src of srcs) {
+                        const r = await folium.rpc.call('discoverLists', { source: src, kind: 'recommend', cat: '', page: 1 }).catch(() => null);
+                        for (const item of (r && r.items) || []) {
+                            out.push(rememberCollection({
+                                id: `discover:${src}:playlist:${item.id}`,
+                                type: 'playlist',
+                                name: item.name || String(item.id),
+                                ...(item.picUrl ? { coverUrl: item.picUrl } : {}),
+                                ...(item.total ? { trackCount: Number(item.total) || undefined } : {}),
+                                data: { source: src, kind: 'playlist', rawId: String(item.id) },
+                            }));
+                            if (out.length >= limit) return out;
+                        }
+                    }
+                    return out;
+                },
+            },
+            'mutations@1': {
+                canAddToPlaylist: (playlist) => Boolean(playlist && String(playlist.id || '').startsWith('my:')),
+                canEditPlaylistTracks: (playlist) => Boolean(playlist && String(playlist.id || '').startsWith('my:')),
+                canSubscribe: (collection) => {
+                    const id = String((collection && collection.id) || '');
+                    return id.startsWith('discover:') || /^([a-z]+):a:(?!name:)/.test(id);
+                },
+                likeSong: async (songOrId, liked) => {
+                    await readyPromise;
+                    const raw = sourceSongToRaw(songOrId);
+                    if (!raw) return;
+                    const like = await folium.rpc.call('ensureLikeList');
+                    const k = `${raw.source}:${raw.id}`;
+                    if (liked) {
+                        await folium.rpc.call('addSongToList', { key: like.key, song: raw });
+                    } else {
+                        const next = (like.songs || []).filter(s => `${s.source}:${s.id}` !== k);
+                        await folium.rpc.call('updateMyList', { key: like.key, songs: next });
+                    }
+                    await refreshLists();
+                },
+                updatePlaylistTracks: async (operation, playlistOrId, tracks) => {
+                    await readyPromise;
+                    const pid = typeof playlistOrId === 'string' ? playlistOrId : (playlistOrId && playlistOrId.id);
+                    if (!pid || !String(pid).startsWith('my:')) return;
+                    const key = String(pid).slice(3);
+                    const lists = await readLists();
+                    const entry = lists.find(x => x.key === key);
+                    if (!entry) return;
+                    const raws = (tracks || []).map(sourceSongToRaw).filter(Boolean);
+                    if (!raws.length) return;
+                    if (operation === 'add') {
+                        for (const raw of raws) {
+                            await folium.rpc.call('addSongToList', { key, song: raw }).catch(() => null);
+                        }
+                    } else if (operation === 'del') {
+                        const delSet = new Set(raws.map(r => `${r.source}:${r.id}`));
+                        if (['merged', 'local', 'like'].includes(entry.kind)) {
+                            const next = (entry.songs || []).filter(s => !delSet.has(`${s.source}:${s.id}`));
+                            await folium.rpc.call('updateMyList', { key, songs: next });
+                        } else {
+                            const nextAdded = (entry.added || []).filter(s => !delSet.has(`${s.source}:${s.id}`));
+                            const nextRemoved = [...new Set([...(entry.removed || []), ...delSet])];
+                            await folium.rpc.call('updateMyList', { key, added: nextAdded, removed: nextRemoved });
+                        }
+                    }
+                    await refreshLists();
+                },
+                createPlaylist: async (name) => {
+                    await readyPromise;
+                    const entry = await folium.rpc.call('createMyList', { name });
+                    await refreshLists();
+                    return myEntryToCollection(entry);
+                },
+                subscribePlaylist: async (playlistOrId, subscribed) => {
+                    await readyPromise;
+                    const pid = typeof playlistOrId === 'string' ? playlistOrId : (playlistOrId && playlistOrId.id);
+                    const col = (typeof playlistOrId === 'object' && playlistOrId) || collectionCache.get(pid);
+                    const sid = String(pid || '');
+                    if (!sid.startsWith('discover:')) return;
+                    const parts = sid.split(':');
+                    const src = parts[1], kind = parts[2] === 'album' ? 'album' : 'playlist', rawId = parts.slice(3).join(':');
+                    const key = `${src}:${kind}:${rawId}`;
+                    if (subscribed) {
+                        await folium.rpc.call('saveMyList', {
+                            source: src, kind, id: rawId,
+                            name: (col && col.name) || rawId,
+                            picUrl: (col && col.coverUrl) || '',
+                            total: (col && col.trackCount) || 0,
+                        });
+                    } else {
+                        await folium.rpc.call('removeMyList', { key });
+                    }
+                    await refreshLists();
+                },
+                subscribeAlbum: async (id, subscribed) => {
+                    await readyPromise;
+                    const sid = String(id || '');
+                    const col = collectionCache.get(sid);
+                    let src = '', rawId = '';
+                    if (sid.startsWith('discover:')) {
+                        const parts = sid.split(':');
+                        src = parts[1]; rawId = parts.slice(3).join(':');
+                    } else {
+                        const m = /^([a-z]+):a:(.+)$/.exec(sid);
+                        if (m) { src = m[1]; rawId = m[2]; }
+                    }
+                    if (!src || !rawId || rawId.startsWith('name:')) return;
+                    const key = `${src}:album:${rawId}`;
+                    if (subscribed) {
+                        await folium.rpc.call('saveMyList', {
+                            source: src, kind: 'album', id: rawId,
+                            name: (col && col.name) || rawId,
+                            picUrl: (col && col.coverUrl) || '',
+                            total: (col && col.trackCount) || 0,
+                        });
+                    } else {
+                        await folium.rpc.call('removeMyList', { key });
+                    }
+                    await refreshLists();
+                },
+            },
         },
     };
 
-    let providerHandle = null;
-    const syncProvider = () => {
-        const want = Boolean(settings.get().enabled) && Boolean(status && status.ready);
-        if (want && !providerHandle) {
-            providerHandle = folium.experimental['omni.providers'].register(providerDef);
-        } else if (!want && providerHandle) {
-            providerHandle.unregister();
-            providerHandle = null;
-        }
-    };
-    syncProvider();
+    // Folium 2 约定：必须在 activate 首次 await 之前同步注册音源
+    sourceHandle = folium.sources.register(sourceDef);
+    const syncProvider = () => notifySourceChanged();
 
-    // ---- 播放联动：myId → 宿主 ref → playSong / enqueue / replaceQueue ----
-    const resolveMyIds = async (ids) => {
-        const out = [];
-        for (let i = 0; i < ids.length; i += 50) {
-            const chunk = ids.slice(i, i + 50);
-            const rs = await folium.omni.resolveSongs(chunk.map(id => ({ source: PROVIDER_SOURCE, id }))).catch(() => []);
-            for (const r of rs || []) if (r && r.status === 'found' && r.song && r.song.ref) out.push(r.song);
+    readyPromise = (async () => {
+        try {
+            const scripts = await folium.rpc.call('listScripts').catch(() => []);
+            scriptOptions = scriptOptionsOf(scripts);
+            const ownSettings = await folium.rpc.call('settingsGet').catch(() => null);
+            if (ownSettings && typeof ownSettings === 'object') {
+                settingValues = { ...SETTING_DEFAULTS, ...ownSettings };
+            }
+            status = await folium.rpc.call('reload', { script: settingValues.script }).catch(e => ({ error: String(e) }));
+            logScriptStatus(status);
+            if (status && status.dataDir) folium.log.info(`脚本目录：${status.dataDir}`);
+        } finally {
+            initDone = true;
+            notifySourceChanged();
+            if (uiRerender) uiRerender();
         }
-        return out;
-    };
+    })();
 
-    // ---- 发现首页 ----
-    const boardsCache = new Map();
-    const chartSongsCache = new Map();
-    const catsCache = new Map();
+    // ---- 汇声管理（仅保留原生「汇声」曲库无法替代的音源脚本管理、偏好设置与歌单导入/合并/导出工具）----
     let uiRerender = null;
     let renderImpl = null;
     let uiState = null;
@@ -621,23 +1346,14 @@ export default async function activate(folium) {
 
     const mountHome = (container, ctx) => {
         const state = uiState || (uiState = {
-            view: 'charts', src: 'wy',
-            boards: [], boardId: null, boardName: '', songs: [], loading: false, error: '',
-            cats: [], cat: '', lists: [], listPage: 1, listHasMore: false, listLoading: false, unsupported: '',
-            col: null, colSrc: '', colSongs: [], colTotal: 0, colLoading: false,
-            qsKeyword: '热门', feedSongs: [], feedLoading: false,
-            query: '', searchItems: [], searchOffset: 0, searchHasMore: false, searching: false,
-            searchSrcFilter: [], searchSingerFilter: '',
-            searchFilteredCount: 0, searchDemotedCount: 0, searchFilterReasons: {},
+            view: 'sources',
             importText: '', importing: false,
-            myLists: [], myMerge: false, mySel: [], merging: false, renamingKey: '', renameText: '', colMyKey: null,
-            creatingList: false, newListName: '',
+            myLists: [], myMerge: false, mySel: [], merging: false, renamingKey: '', renameText: '',
             scripts: [], scriptsLoading: false, editor: null,
         });
-        state.loading = false; state.listLoading = false; state.colLoading = false;
-        state.feedLoading = false; state.searching = false; state.importing = false; state.scriptsLoading = false;
+        state.importing = false; state.scriptsLoading = false; state.merging = false;
         if (state.editor) state.editor.saving = false;
-        if (state.view === 'settings') state.view = 'sources';
+        if (state.view !== 'sources' && state.view !== 'tools') state.view = 'sources';
         listsGetter = () => state.myLists;
         listsSync = (l) => { state.myLists = l; render(); };
 
@@ -645,660 +1361,182 @@ export default async function activate(folium) {
         root.className = 'lx-root';
         const style = document.createElement('style');
         style.textContent = `
-.lx-root{display:flex;flex-direction:column;height:100%;min-height:0;font-family:var(--folium-font,sans-serif);color:var(--lx-text);background:var(--lx-bg);font-size:14px;position:relative}
-.lx-root *{box-sizing:border-box}
-.lx-head{display:flex;align-items:center;gap:12px;padding:14px 20px 10px;flex-wrap:wrap}
-.lx-title{font-size:18px;font-weight:700}
-.lx-chip{font-size:12px;padding:2px 10px;border-radius:999px;background:color-mix(in srgb,var(--lx-primary) 18%,transparent);color:var(--lx-primary)}
-.lx-chip.bad{background:color-mix(in srgb,#e5484d 18%,transparent);color:#e5484d}
+.lx-root{position:relative;display:flex;flex-direction:column;height:100%;min-height:0;box-sizing:border-box;padding:14px 20px 18px;gap:12px;font-family:inherit;color:var(--lx-text);background:var(--lx-bg,transparent);overflow:hidden}
+.lx-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.lx-title{font-size:20px;font-weight:700;letter-spacing:.3px}
+.lx-chip{font-size:12px;padding:3px 9px;border-radius:999px;background:var(--lx-surface);opacity:.85}
+.lx-chip.bad{background:rgba(220,60,60,.18);color:#ff6b6b;opacity:1}
 .lx-tabs{display:flex;gap:6px;margin-left:auto;flex-wrap:wrap}
 .lx-tab{border:none;cursor:pointer;padding:6px 16px;border-radius:8px;background:transparent;color:var(--lx-text);opacity:.65;font-size:14px}
 .lx-tab.on{background:var(--lx-accent,#4f8ef7);color:var(--lx-on-accent,#fff);opacity:1}
-.lx-plats{display:flex;gap:6px;padding:0 20px 10px;flex-wrap:wrap}
-.lx-plat{border:1px solid color-mix(in srgb,var(--lx-text) 20%,transparent);cursor:pointer;padding:4px 14px;border-radius:999px;background:transparent;color:var(--lx-text);font-size:13px}
-.lx-plat.on{border-color:var(--lx-primary);color:var(--lx-primary);background:color-mix(in srgb,var(--lx-primary) 12%,transparent)}
-.lx-body{display:flex;flex:1;min-height:0;gap:0}
-.lx-boards{width:190px;overflow-y:auto;padding:0 10px 16px 20px;display:flex;flex-direction:column;gap:4px;flex-shrink:0}
-.lx-board{border:none;text-align:left;cursor:pointer;padding:8px 12px;border-radius:8px;background:transparent;color:var(--lx-text);font-size:13px;opacity:.8}
-.lx-board:hover{background:color-mix(in srgb,var(--lx-text) 8%,transparent)}
-.lx-board.on{background:color-mix(in srgb,var(--lx-primary) 16%,transparent);color:var(--lx-primary);opacity:1;font-weight:600}
-.lx-main{flex:1;min-width:0;display:flex;flex-direction:column;padding:0 20px 12px}
-.lx-toolbar{display:flex;align-items:center;gap:10px;padding:4px 0 10px;flex-wrap:wrap}
-.lx-boardname{font-weight:600;font-size:15px}
-.lx-count{opacity:.55;font-size:12px}
-.lx-btn{border:none;cursor:pointer;padding:6px 14px;border-radius:8px;background:var(--lx-accent,#4f8ef7);color:var(--lx-on-accent,#fff);font-size:13px}
-.lx-btn.ghost{background:color-mix(in srgb,var(--lx-text) 10%,transparent);color:var(--lx-text)}
-.lx-btn:disabled{opacity:.45;cursor:default}
-.lx-btn.sm{padding:3px 9px;font-size:12px;border-radius:6px}
-.lx-list{flex:1;overflow-y:auto;min-height:0;border-radius:10px;background:color-mix(in srgb,var(--lx-text) 4%,transparent)}
-.lx-row{display:flex;align-items:center;gap:10px;padding:7px 12px;border-bottom:1px solid color-mix(in srgb,var(--lx-text) 7%,transparent)}
-.lx-row:hover{background:color-mix(in srgb,var(--lx-primary) 8%,transparent)}
-.lx-idx{width:28px;text-align:right;opacity:.45;font-size:12px;flex-shrink:0}
-.lx-cover{width:38px;height:38px;border-radius:6px;object-fit:cover;flex-shrink:0;background:color-mix(in srgb,var(--lx-text) 10%,transparent)}
-.lx-meta{flex:1;min-width:0}
-.lx-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13.5px}
-.lx-artist{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;opacity:.55}
-.lx-album{width:20%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;opacity:.55;flex-shrink:0}
-.lx-dur{width:44px;font-size:12px;opacity:.55;flex-shrink:0}
-.lx-src{font-size:11px;padding:1px 7px;border-radius:999px;background:color-mix(in srgb,var(--lx-primary) 14%,transparent);color:var(--lx-primary);flex-shrink:0}
-.lx-acts{display:flex;gap:6px;flex-shrink:0}
-.lx-msg{padding:24px;text-align:center;opacity:.6}
-.lx-msg.err{color:#e5484d;opacity:1}
-.lx-searchbar{display:flex;gap:8px;padding:0 0 12px}
-.lx-input{flex:1;padding:8px 14px;border-radius:8px;border:1px solid color-mix(in srgb,var(--lx-text) 22%,transparent);background:color-mix(in srgb,var(--lx-text) 5%,transparent);color:var(--lx-text);font-size:14px;outline:none;min-width:0}
-.lx-input:focus{border-color:var(--lx-primary)}
-.lx-toast{position:absolute;left:50%;bottom:18px;transform:translateX(-50%);background:color-mix(in srgb,var(--lx-text) 88%,var(--lx-bg));color:var(--lx-bg);padding:8px 18px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .25s;pointer-events:none;max-width:80%;z-index:5}
-.lx-toast.show{opacity:.95}
-.lx-foot{padding:8px 0 0;text-align:center}
-.lx-cats{display:flex;gap:6px;padding:0 0 10px;overflow-x:auto;flex-shrink:0}
-.lx-select{flex:0 0 auto;width:auto;max-width:200px;padding:3px 12px;font-size:12px;border-radius:999px;border:1px solid color-mix(in srgb,var(--lx-text) 22%,transparent);background:color-mix(in srgb,var(--lx-text) 5%,transparent);color:var(--lx-text);outline:none;cursor:pointer}
-.lx-select option{background:var(--lx-bg);color:var(--lx-text)}
-.lx-cat{border:1px solid color-mix(in srgb,var(--lx-text) 18%,transparent);cursor:pointer;padding:3px 12px;border-radius:999px;background:transparent;color:var(--lx-text);font-size:12px;white-space:nowrap;opacity:.8}
-.lx-cat.on{border-color:var(--lx-primary);color:var(--lx-primary);background:color-mix(in srgb,var(--lx-primary) 12%,transparent);opacity:1}
-.lx-grid{flex:1;overflow-y:auto;min-height:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:14px;align-content:start;padding:2px}
-.lx-card{cursor:pointer;border-radius:10px;overflow:hidden;background:color-mix(in srgb,var(--lx-text) 5%,transparent);border:none;padding:0;text-align:left;color:var(--lx-text)}
-.lx-card:hover{background:color-mix(in srgb,var(--lx-primary) 12%,transparent)}
-.lx-card img{width:100%;aspect-ratio:1;object-fit:cover;display:block;background:color-mix(in srgb,var(--lx-text) 10%,transparent)}
-.lx-cardname{font-size:12.5px;padding:7px 9px 2px;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.lx-cardsub{font-size:11px;opacity:.55;padding:0 9px 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.lx-colhead{display:flex;align-items:center;gap:12px;padding:0 0 12px}
-.lx-colhead img{width:64px;height:64px;border-radius:8px;object-fit:cover;flex-shrink:0}
-.lx-colinfo{flex:1;min-width:0}
-.lx-colname{font-size:16px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.lx-colsub{font-size:12px;opacity:.55;margin-top:3px}
-.lx-import{display:flex;gap:8px;padding:0 0 12px;align-items:center}
-.lx-import .lx-input{font-size:13px;padding:6px 12px}
-.lx-reninput{flex:none;width:100%;font-size:13px;padding:4px 10px;margin:0 0 4px}
-.lx-hint{font-size:12px;opacity:.5;white-space:nowrap}
-.lx-myitem{border-bottom:1px solid color-mix(in srgb,var(--lx-text) 7%,transparent)}
-.lx-myrow{display:flex;align-items:center;gap:10px;padding:8px 12px;cursor:pointer}
-.lx-check{flex:none;width:16px;height:16px;margin:0 2px;cursor:pointer}
-.lx-myrow:hover{background:color-mix(in srgb,var(--lx-primary) 8%,transparent)}
-.lx-mycover{width:44px;height:44px;border-radius:6px;object-fit:cover;flex-shrink:0;background:color-mix(in srgb,var(--lx-text) 10%,transparent)}
-.lx-note{font-size:12px;opacity:.55;padding:0 0 10px;line-height:1.5}
-.lx-script{display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid color-mix(in srgb,var(--lx-text) 7%,transparent)}
-.lx-script:hover{background:color-mix(in srgb,var(--lx-primary) 8%,transparent)}
+.lx-banner{font-size:12px;padding:8px 12px;border-radius:10px;background:var(--lx-surface);opacity:.82;line-height:1.5}
+.lx-main{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;gap:10px;overflow:hidden}
+.lx-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.lx-boardname{font-size:16px;font-weight:600}
+.lx-count{font-size:12px;opacity:.55}
+.lx-btn{border:none;cursor:pointer;padding:6px 14px;border-radius:8px;background:var(--lx-accent,#4f8ef7);color:var(--lx-on-accent,#fff);font-size:13px;white-space:nowrap}
+.lx-btn.ghost{background:var(--lx-surface);color:var(--lx-text)}
+.lx-btn.sm{padding:4px 10px;font-size:12px}
+.lx-btn:disabled{opacity:.4;cursor:default}
+.lx-list{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:4px;padding-right:4px}
+.lx-acts{display:flex;gap:4px;align-items:center}
+.lx-src{font-size:11px;padding:2px 6px;border-radius:4px;background:var(--lx-surface);opacity:.7;white-space:nowrap}
+.lx-import{display:flex;gap:8px}
+.lx-input{flex:1;min-width:0;padding:8px 12px;border-radius:8px;border:1px solid var(--lx-border);background:var(--lx-surface);color:var(--lx-text);font-size:14px;outline:none}
+.lx-input:focus{border-color:var(--lx-accent,#4f8ef7)}
+.lx-note{font-size:12px;opacity:.6;line-height:1.5}
+.lx-msg{padding:36px 0;text-align:center;opacity:.6;font-size:14px}
+.lx-script{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;background:var(--lx-surface)}
 .lx-scriptmeta{flex:1;min-width:0}
-.lx-scriptname{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.lx-scriptsub{font-size:12px;opacity:.55;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
-.lx-editor{flex:1;min-height:0;width:100%;resize:none;border-radius:10px;border:1px solid color-mix(in srgb,var(--lx-text) 22%,transparent);background:color-mix(in srgb,var(--lx-text) 5%,transparent);color:var(--lx-text);font-family:ui-monospace,Consolas,monospace;font-size:12.5px;padding:12px;outline:none;line-height:1.55}
-.lx-editor:focus{border-color:var(--lx-primary)}
+.lx-scriptname{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lx-scriptsub{font-size:12px;opacity:.6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.lx-editor{flex:1;min-height:240px;width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid var(--lx-border);background:var(--lx-surface);color:var(--lx-text);font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;resize:none;outline:none}
+.lx-editor:focus{border-color:var(--lx-accent,#4f8ef7)}
+.lx-select{padding:5px 10px;border-radius:8px;border:1px solid var(--lx-border);background:var(--lx-surface);color:var(--lx-text);font-size:13px;outline:none;cursor:pointer}
+.lx-select option{background:var(--lx-bg-solid,#222);color:var(--lx-text)}
+.lx-toast{position:absolute;left:50%;bottom:20px;transform:translateX(-50%);padding:8px 16px;border-radius:10px;background:rgba(20,20,24,.92);color:#fff;font-size:13px;pointer-events:none;opacity:0;transition:opacity .2s;max-width:80%;text-align:center;z-index:5}
+.lx-toast.show{opacity:1}
 `;
         root.appendChild(style);
-
-        const applyTheme = () => {
-            const t = ctx.getTheme();
-            const accent = t.accentColor || t.primaryColor || '#4f8ef7';
-            root.style.setProperty('--lx-bg', t.backgroundColor || 'transparent');
-            root.style.setProperty('--lx-primary', t.primaryColor || '#4f8ef7');
-            root.style.setProperty('--lx-accent', accent);
-            root.style.setProperty('--lx-on-accent', colorLum(accent) > 0.45 ? '#101014' : '#ffffff');
-            root.style.setProperty('--lx-text', t.isDaylight ? '#1c1c1e' : '#f2f2f7');
-        };
-        applyTheme();
-        const offTheme = ctx.onChange(applyTheme);
-
-        let toastTimer = null;
         const toastEl = document.createElement('div');
         toastEl.className = 'lx-toast';
+        let toastTimer = null;
         const toast = (msg) => {
             toastEl.textContent = msg;
             toastEl.classList.add('show');
             clearTimeout(toastTimer);
-            toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+            toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2800);
         };
+
+        const applyTheme = () => {
+            const t = (ctx && ctx.getTheme && ctx.getTheme()) || {};
+            const dark = t.isDark !== false;
+            const accent = t.primary || '#4f8ef7';
+            root.style.setProperty('--lx-text', t.text || (dark ? '#f2f2f4' : '#18181b'));
+            root.style.setProperty('--lx-bg', 'transparent');
+            root.style.setProperty('--lx-bg-solid', dark ? '#1f1f24' : '#ffffff');
+            root.style.setProperty('--lx-accent', accent);
+            root.style.setProperty('--lx-on-accent', colorLum(accent) > 0.55 ? '#111' : '#fff');
+            root.style.setProperty('--lx-surface', dark ? 'rgba(255,255,255,.07)' : 'rgba(0,0,0,.055)');
+            root.style.setProperty('--lx-border', dark ? 'rgba(255,255,255,.14)' : 'rgba(0,0,0,.14)');
+        };
+        applyTheme();
+        const offTheme = ctx && ctx.onChange ? ctx.onChange(applyTheme) : null;
 
         const el = (tag, cls, text) => {
             const n = document.createElement(tag);
             if (cls) n.className = cls;
-            if (text != null) n.textContent = text;
+            if (text !== undefined) n.textContent = text;
             return n;
         };
 
-        const requireReady = () => {
-            if (!settings.get().enabled || !(status && status.ready)) {
-                toast('自定义源未启用或脚本未就绪，请到「发现 → 音源」检查');
-                return false;
-            }
-            return true;
+        const loadScripts = async () => {
+            state.scriptsLoading = true; render();
+            try { state.scripts = await refreshScriptOptions(); }
+            finally { state.scriptsLoading = false; render(); }
         };
 
-        const playOne = async (id) => {
-            if (!requireReady()) return;
-            const songs = await resolveMyIds([id]);
-            if (!songs.length) { toast('歌曲解析失败'); return; }
-            const ok = await folium.playback.playSong(songs[0]);
-            if (!ok) toast('播放失败');
-        };
-        const enqueueOne = async (id) => {
-            if (!requireReady()) return;
-            const songs = await resolveMyIds([id]);
-            if (!songs.length) { toast('歌曲解析失败'); return; }
-            folium.playback.enqueue(songs[0]);
-            toast('已加入队列');
-        };
-        const playAll = async (ids) => {
-            if (!requireReady() || !ids.length) return;
-            toast(`正在解析 ${ids.length} 首…`);
-            const songs = await resolveMyIds(ids);
-            if (!songs.length) { toast('没有可播放的歌曲'); return; }
-            const q = folium.playback.getQueue({ limit: 1 });
-            const res = await folium.playback.replaceQueue(songs, { expectedVersion: q.version }).catch(e => ({ status: 'refused', reason: String(e && e.message) }));
-            if (res.status !== 'replaced') { toast(`替换队列失败：${res.reason || '未知'}`); return; }
-            await folium.playback.playSong(songs[0]);
-            toast(`已播放全部（${songs.length} 首）`);
-        };
-
-        const songRow = (song, idx, onRemove) => {
-            const row = el('div', 'lx-row');
-            row.appendChild(el('span', 'lx-idx', String(idx + 1)));
-            if (song.coverUrl) {
-                const img = el('img', 'lx-cover');
-                img.loading = 'lazy';
-                img.src = song.coverUrl;
-                img.onerror = () => img.remove();
-                row.appendChild(img);
-            } else row.appendChild(el('span', 'lx-cover'));
-            const meta = el('div', 'lx-meta');
-            meta.appendChild(el('div', 'lx-name', song.title));
-            meta.appendChild(el('div', 'lx-artist', (song.artists || []).join(' / ')));
-            row.appendChild(meta);
-            const parsed = splitId(song.id);
-            if (parsed && PLATFORMS[parsed.src]) row.appendChild(el('span', 'lx-src', PLATFORMS[parsed.src].short));
-            row.appendChild(el('span', 'lx-album', song.album || ''));
-            row.appendChild(el('span', 'lx-dur', song.durationMs ? fmtDuration(song.durationMs / 1000) : ''));
-            const acts = el('div', 'lx-acts');
-            const bPlay = el('button', 'lx-btn sm', '播放');
-            bPlay.onclick = () => playOne(song.id);
-            const bAdd = el('button', 'lx-btn sm ghost', '＋');
-            bAdd.title = '加入队列';
-            bAdd.onclick = () => enqueueOne(song.id);
-            acts.appendChild(bPlay);
-            acts.appendChild(bAdd);
-            if (onRemove) {
-                const bRm = el('button', 'lx-btn sm ghost', '移出');
-                bRm.title = '从本收藏移出';
-                bRm.onclick = () => onRemove(song);
-                acts.appendChild(bRm);
-            }
-            row.appendChild(acts);
-            return row;
-        };
-
-        const songListEl = (songs, loading, error, emptyText, onRemove) => {
-            const list = el('div', 'lx-list');
-            if (loading && !songs.length) list.appendChild(el('div', 'lx-msg', '加载中…'));
-            else if (error && !songs.length) list.appendChild(el('div', 'lx-msg err', error));
-            else if (!songs.length) list.appendChild(el('div', 'lx-msg', emptyText));
-            else songs.forEach((s, i) => list.appendChild(songRow(s, i, onRemove)));
-            return list;
-        };
-
-        // ---- 榜单 ----
-        const loadBoards = async (src) => {
-            if (!boardsCache.has(src)) {
-                const list = await folium.rpc.call('chartLists', { source: src });
-                boardsCache.set(src, list);
-            }
-            return boardsCache.get(src);
-        };
-        const loadChart = async (src, boardId, boardName) => {
-            state.loading = true; state.error = ''; state.boardId = boardId; state.boardName = boardName; state.songs = [];
-            render();
-            try {
-                const key = `${src}:${boardId}`;
-                if (!chartSongsCache.has(key)) {
-                    const r = await folium.rpc.call('chartSongs', { source: src, boardId });
-                    chartSongsCache.set(key, r.songs.map(s => platformToProviderSong(src, s)));
-                }
-                if (state.boardId !== boardId || state.src !== src) return;
-                state.songs = chartSongsCache.get(key);
-            } catch (e) {
-                state.error = `榜单加载失败：${e && e.message}`;
-            }
-            state.loading = false;
-            render();
-        };
-
-        // ---- 发现（推荐/歌单/专辑）----
-        const discoverKind = () => state.view === 'recommend' ? 'recommend' : state.view;
-        const loadCats = async (src, kind) => {
-            const key = `${src}:${kind}`;
-            if (!catsCache.has(key)) {
-                const cats = await folium.rpc.call('discoverCats', { source: src, kind }).catch(() => []);
-                catsCache.set(key, cats || []);
-            }
-            return catsCache.get(key);
-        };
         const loadMyLists = async () => {
-            state.listLoading = true; state.error = '';
+            const v = await folium.rpc.call('myLists').catch(() => []);
+            state.myLists = Array.isArray(v) ? v : [];
             render();
-            try { state.myLists = (await folium.rpc.call('myLists')) || []; }
-            catch (e) { state.error = `加载失败：${e && e.message}`; }
-            state.listLoading = false;
-            render();
-        };
-        const loadLists = async (reset) => {
-            const src = state.src, kind = discoverKind();
-            const cat = state.cat;
-            if (reset) { state.lists = []; state.listPage = 1; state.listHasMore = false; state.unsupported = ''; }
-            state.listLoading = true; state.error = '';
-            render();
-            try {
-                const r = await folium.rpc.call('discoverLists', { source: src, kind, cat, page: state.listPage });
-                if (state.src !== src || discoverKind() !== kind) return;
-                if (r.unsupported) { state.unsupported = r.unsupported; state.listHasMore = false; }
-                else {
-                    state.lists = reset ? (r.items || []) : state.lists.concat(r.items || []);
-                    state.listHasMore = Boolean(r.hasMore);
-                    state.listPage += 1;
-                }
-            } catch (e) {
-                state.error = `加载失败：${e && e.message}`;
-            }
-            state.listLoading = false;
-            render();
-        };
-        const loadFeed = async () => {
-            state.feedLoading = true; state.error = ''; state.feedSongs = [];
-            render();
-            try {
-                const r = await folium.rpc.call('qsFeed', { count: 30 });
-                state.feedSongs = (r.songs || []).map(s => platformToProviderSong('qs', s));
-                if (!state.feedSongs.length) state.error = '暂无推荐';
-            } catch (e) {
-                state.error = `推荐加载失败：${e && e.message}`;
-            }
-            state.feedLoading = false;
-            render();
-        };
-        const openCol = async (item, kind, srcArg) => {
-            const src = srcArg || state.src;
-            state.colSrc = src;
-            state.colMyKey = item.key || null;
-            state.col = { ...item, kind };
-            state.colSongs = []; state.colTotal = 0; state.colLoading = true; state.error = '';
-            render();
-            if (Array.isArray(item.songs)) {
-                state.colSongs = item.songs.map(s => platformToProviderSong(s.source, s));
-                state.colTotal = state.colSongs.length;
-                state.colLoading = false;
-                if (!state.colSongs.length) state.error = '该列表暂无歌曲';
-                render();
-                return;
-            }
-            try {
-                const r = await folium.rpc.call('discoverSongs', { source: src, kind, id: item.id });
-                if (!state.col || state.col.id !== item.id) return;
-                state.colSongs = (r.songs || []).map(s => platformToProviderSong(src, s));
-                state.colTotal = r.total || state.colSongs.length;
-                const freshTotal = state.colTotal;
-                const myEntry = state.colMyKey ? state.myLists.find(x => x.key === state.colMyKey) : null;
-                const rem = new Set((myEntry && myEntry.removed) || []);
-                if (rem.size) {
-                    state.colSongs = state.colSongs.filter(s => !rem.has(s.id));
-                    state.colTotal = state.colSongs.length;
-                }
-                const add = (myEntry && myEntry.added) || [];
-                if (add.length) {
-                    const have = new Set(state.colSongs.map(s => s.id));
-                    for (const s of add) {
-                        const p = platformToProviderSong(s.source, s);
-                        if (!have.has(p.id)) { have.add(p.id); state.colSongs.push(p); }
-                    }
-                    state.colTotal = state.colSongs.length;
-                }
-                if (r.name) state.col.name = r.name;
-                if (r.picUrl) state.col.picUrl = r.picUrl;
-                // 写回平台最新总数（不含本地覆盖层，行上计数另算 removed/added），「我的」行歌曲数随打开刷新
-                if (myEntry && (myEntry.total !== freshTotal || myEntry.name !== state.col.name || myEntry.picUrl !== state.col.picUrl)) {
-                    myEntry.total = freshTotal; myEntry.name = state.col.name; myEntry.picUrl = state.col.picUrl;
-                    void folium.rpc.call('saveMyList', { source: src, kind, id: item.id, name: state.col.name, picUrl: state.col.picUrl, total: freshTotal }).catch(() => {});
-                }
-                if (!state.colSongs.length) state.error = '该列表暂无歌曲';
-            } catch (e) {
-                state.error = `歌曲加载失败：${e && e.message}`;
-            }
-            state.colLoading = false;
-            render();
-        };
-        const myListsEl = () => {
-            const list = el('div', 'lx-list');
-            if (state.listLoading && !state.myLists.length) { list.appendChild(el('div', 'lx-msg', '加载中…')); return list; }
-            if (state.error && !state.myLists.length) { list.appendChild(el('div', 'lx-msg err', state.error)); return list; }
-            if (!state.myLists.length) { list.appendChild(el('div', 'lx-msg', '还没有收藏：上方粘贴链接导入、新建歌单，或在播放页收藏当前歌曲')); return list; }
-            const ordered = state.myLists.slice().sort((a, b) => (a.kind === 'like' ? 0 : 1) - (b.kind === 'like' ? 0 : 1));
-            for (const item of ordered) {
-                const wrap = el('div', 'lx-myitem');
-                const row = el('div', 'lx-myrow');
-                if (state.myMerge) {
-                    const ck = el('input', 'lx-check');
-                    ck.type = 'checkbox';
-                    ck.checked = state.mySel.includes(item.key);
-                    ck.onclick = (e) => { e.stopPropagation(); toggleSel(item.key); };
-                    row.appendChild(ck);
-                }
-                if (item.picUrl) {
-                    const img = el('img', 'lx-mycover');
-                    img.loading = 'lazy';
-                    img.src = item.picUrl;
-                    img.onerror = () => img.remove();
-                    row.appendChild(img);
-                } else row.appendChild(el('span', 'lx-mycover'));
-                const meta = el('div', 'lx-meta');
-                if (state.renamingKey === item.key) {
-                    const inp = el('input', 'lx-input lx-reninput');
-                    inp.value = state.renameText;
-                    inp.oninput = () => { state.renameText = inp.value; };
-                    inp.onkeydown = (e) => {
-                        if (e.key === 'Enter') void commitRename(item);
-                        else if (e.key === 'Escape') { state.renamingKey = ''; render(); }
-                    };
-                    meta.appendChild(inp);
-                } else {
-                    meta.appendChild(el('div', 'lx-name', item.name || `${item.source}:${item.id}`));
-                }
-                const plat = item.kind === 'merged' ? '合并' : item.kind === 'like' ? '喜欢' : item.kind === 'local' ? '本地' : (PLATFORMS[item.source] ? PLATFORMS[item.source].short : item.source);
-                const shownTotal = shownTotalOf(item);
-                meta.appendChild(el('div', 'lx-artist', `${plat} · ${item.kind === 'album' ? '专辑' : '歌单'}${shownTotal ? ` · ${shownTotal} 首` : ''}`));
-                row.appendChild(meta);
-                const acts = el('div', 'lx-acts');
-                const bOpen = el('button', 'lx-btn sm ghost', '进入');
-                bOpen.onclick = (e) => { e.stopPropagation(); void openCol(item, item.kind, item.source); };
-                const bDel = el('button', 'lx-btn sm ghost', '删除');
-                bDel.onclick = async (e) => {
-                    e.stopPropagation();
-                    await folium.rpc.call('removeMyList', { key: item.key }).catch(() => {});
-                    state.myLists = state.myLists.filter(x => x.key !== item.key);
-                    if (state.renamingKey === item.key) state.renamingKey = '';
-                    if (state.colMyKey === item.key) { state.colMyKey = null; state.col = null; state.colSongs = []; }
-                    render();
-                    toast('已移除收藏');
-                };
-                if (!state.myMerge) {
-                    if (state.renamingKey === item.key) {
-                        const bSave = el('button', 'lx-btn sm', '保存');
-                        bSave.onclick = (e) => { e.stopPropagation(); void commitRename(item); };
-                        const bCancel = el('button', 'lx-btn sm ghost', '取消');
-                        bCancel.onclick = (e) => { e.stopPropagation(); state.renamingKey = ''; render(); };
-                        acts.appendChild(bSave);
-                        acts.appendChild(bCancel);
-                    } else {
-                        acts.appendChild(bOpen);
-                        const bExp = el('button', 'lx-btn sm ghost', '导出');
-                        bExp.onclick = (e) => {
-                            e.stopPropagation();
-                            void (async () => {
-                                try {
-                                    const r = await folium.rpc.call('exportMyList', { key: item.key });
-                                    toast(`已导出 ${r.total} 首：${r.file}`);
-                                } catch (err) { toast(`导出失败：${err && err.message}`); }
-                            })();
-                        };
-                        acts.appendChild(bExp);
-                        const bRen = el('button', 'lx-btn sm ghost', '重命名');
-                        bRen.onclick = (e) => { e.stopPropagation(); state.renamingKey = item.key; state.renameText = item.name || ''; render(); };
-                        acts.appendChild(bRen);
-                        acts.appendChild(bDel);
-                    }
-                    row.appendChild(acts);
-                }
-                row.onclick = () => {
-                    if (state.myMerge) { toggleSel(item.key); return; }
-                    if (state.renamingKey === item.key) return;
-                    void openCol(item, item.kind, item.source);
-                };
-                wrap.appendChild(row);
-                list.appendChild(wrap);
-            }
-            return list;
         };
 
-        const toggleSel = (key) => {
-            state.mySel = state.mySel.includes(key) ? state.mySel.filter(k => k !== key) : state.mySel.concat(key);
-            render();
-        };
-        const commitRename = async (item) => {
-            const name = state.renameText.trim();
-            if (!name) { toast('名称不能为空'); return; }
-            try {
-                const entry = await folium.rpc.call('updateMyList', { key: item.key, name });
-                state.myLists = state.myLists.map(x => x.key === item.key ? entry : x);
-                if (state.colMyKey === item.key && state.col) state.col.name = entry.name;
-                state.renamingKey = '';
-                toast('已重命名');
-            } catch (e) { toast(`重命名失败：${e && e.message}`); }
-            render();
-        };
-        const commitCreateList = async () => {
-            const name = state.newListName.trim();
-            if (!name) { toast('名称不能为空'); return; }
-            try {
-                const entry = await folium.rpc.call('createMyList', { name });
-                state.myLists = [entry].concat(state.myLists.filter(x => x.key !== entry.key));
-                state.creatingList = false; state.newListName = '';
-                toast(`已新建「${entry.name}」`);
-            } catch (e) { toast(`新建失败：${e && e.message}`); }
-            render();
-        };
-        const removeSongFromCol = async (p) => {
-            const entry = state.myLists.find(x => x.key === state.colMyKey);
-            if (!entry || state.colLoading) return;
-            try {
-                let upd, msg;
-                if (Array.isArray(entry.songs)) {
-                    const songs = entry.songs.filter(s => `${s.source}:${s.id}` !== p.id);
-                    upd = await folium.rpc.call('updateMyList', { key: entry.key, songs });
-                    msg = `已移出「${p.title}」`;
-                } else if ((entry.added || []).some(s => `${s.source}:${s.id}` === p.id)) {
-                    const added = entry.added.filter(s => `${s.source}:${s.id}` !== p.id);
-                    upd = await folium.rpc.call('updateMyList', { key: entry.key, added });
-                    msg = `已移出「${p.title}」（本地加歌）`;
-                } else {
-                    const removed = (entry.removed || []).concat(p.id);
-                    upd = await folium.rpc.call('updateMyList', { key: entry.key, removed });
-                    msg = `已移出「${p.title}」（仅本收藏，不影响平台原歌单）`;
-                }
-                state.myLists = state.myLists.map(x => x.key === entry.key ? upd : x);
-                state.colSongs = state.colSongs.filter(s => s.id !== p.id);
-                state.colTotal = state.colSongs.length;
-                state.error = state.colSongs.length ? '' : '该列表暂无歌曲';
-                toast(msg);
-            } catch (e) { toast(`移出失败：${e && e.message}`); }
-            render();
-        };
-        const doMerge = async () => {
-            if (state.merging || state.mySel.length < 2) return;
-            const picked = state.mySel.map(k => state.myLists.find(x => x.key === k)).filter(Boolean);
-            if (picked.length < 2) { toast('请先勾选至少两个收藏'); return; }
-            state.merging = true; state.error = '';
-            render();
-            try {
-                const seenId = new Set(), seenSong = new Set();
-                const songs = [];
-                let removed = 0;
-                const norm = (v) => String(v || '').toLowerCase().replace(/\s+/g, ' ').trim();
-                for (const entry of picked) {
-                    let raw;
-                    if (Array.isArray(entry.songs)) raw = entry.songs;
-                    else {
-                        const r = await folium.rpc.call('discoverSongs', { source: entry.source, kind: entry.kind, id: entry.id });
-                        raw = (r.songs || []).map(s => ({ ...s, source: entry.source })).concat(entry.added || []);
-                    }
-                    for (const s of raw) {
-                        const src = s.source || entry.source;
-                        const p = platformToProviderSong(src, s);
-                        const t = norm(p.title), a = norm((p.artists || []).join(','));
-                        const k2 = t && a ? `${t}|${a}` : '';
-                        if (seenId.has(p.id) || (k2 && seenSong.has(k2))) { removed += 1; continue; }
-                        seenId.add(p.id); if (k2) seenSong.add(k2);
-                        songs.push({ ...s, source: src });
-                    }
-                }
-                if (!songs.length) throw new Error('所选收藏里没有歌曲');
-                const name = picked.map(x => x.name || x.id).join(' + ');
-                const entry = await folium.rpc.call('saveMergedList', { name, picUrl: picked[0].picUrl || '', songs });
-                state.myLists = [entry].concat(state.myLists.filter(x => x.key !== entry.key));
-                state.myMerge = false; state.mySel = [];
-                toast(`已合并为「${entry.name}」：${entry.total} 首，去掉 ${removed} 首重复`);
-            } catch (e) {
-                toast(`合并失败：${e && e.message}`);
-            }
-            state.merging = false;
-            render();
-        };
         const doImport = async () => {
             const text = state.importText.trim();
             if (!text || state.importing) return;
-            state.importing = true; state.error = '';
-            render();
+            state.importing = true; render();
             try {
                 const r = await folium.rpc.call('importPlaylist', { url: text });
-                if (!r || !r.source || !r.id) throw new Error('无法识别该链接');
-                state.src = r.source;
-                if (state.view !== 'my') state.view = r.kind === 'album' ? 'album' : 'playlist';
-                state.col = null; state.importText = '';
-                state.cats = []; state.cat = '';
-                state.lists = []; state.listPage = 1; state.listHasMore = false; state.unsupported = '';
-                render();
-                void (async () => {
-                    const kind = r.kind === 'album' ? 'album' : 'playlist';
-                    const cats = await loadCats(r.source, kind);
-                    if (state.src !== r.source || state.view !== (kind === 'album' ? 'album' : 'playlist')) return;
-                    state.cats = cats;
-                    state.cat = cats.length ? cats[0].id : '';
-                    render();
-                    await loadLists(true);
-                })();
-                await openCol({ id: r.id, name: '', picUrl: '' }, r.kind === 'album' ? 'album' : 'playlist');
-                try {
-                    const entry = await folium.rpc.call('saveMyList', {
-                        source: r.source, kind: r.kind, id: r.id,
-                        name: (state.col && state.col.name) || '', picUrl: (state.col && state.col.picUrl) || '', total: state.colTotal,
-                    });
-                    state.myLists = [entry].concat(state.myLists.filter(x => x.key !== entry.key));
-                    state.colMyKey = entry.key;
-                } catch { /* 收藏失败不影响导入 */ }
-                toast(`已导入 ${PLATFORMS[r.source].label}${r.kind === 'album' ? '专辑' : '歌单'}，可在「我的」找到`);
+                const entry = await folium.rpc.call('saveMyList', {
+                    source: r.source, kind: r.kind, id: r.id,
+                    name: r.info.name || r.id, picUrl: r.info.picUrl || '', total: (r.songs || []).length,
+                });
+                state.myLists = [entry].concat(state.myLists.filter(x => x.key !== entry.key));
+                state.importText = '';
+                notifySourceChanged();
+                toast(`已导入「${entry.name}」（${(r.songs || []).length} 首），已同步到顶部「汇声」曲库`);
             } catch (e) {
-                toast(`导入失败：${e && e.message}`);
+                toast(`导入失败：${(e && e.message) || e}`);
+            } finally {
+                state.importing = false; render();
             }
-            state.importing = false;
-            render();
         };
 
-        const resetDiscover = () => {
-            state.col = null; state.colSongs = []; state.colMyKey = null; state.cats = []; state.cat = '';
-            state.lists = []; state.listPage = 1; state.listHasMore = false; state.unsupported = ''; state.error = '';
-        };
-        const enterView = async () => {
-            const src = state.src, view = state.view;
-            state.myMerge = false; state.mySel = []; state.renamingKey = '';
-            if (view === 'my') {
-                state.col = null; state.colSongs = []; state.colMyKey = null; state.error = '';
-                render();
-                await loadMyLists();
-                return;
-            }
-            if (view === 'charts') {
-                state.boardId = null; state.songs = []; state.error = '';
-                render();
-                try {
-                    const boards = await loadBoards(src);
-                    if (state.src !== src || state.view !== 'charts') return;
-                    state.boards = boards;
-                    if (boards.length) await loadChart(src, boards[0].id, boards[0].name);
-                } catch (e) {
-                    state.error = `榜单列表加载失败：${e && e.message}`;
-                    render();
+        const doMerge = async () => {
+            if (state.merging || state.mySel.length < 2) return;
+            const picked = state.mySel.map(k => state.myLists.find(x => x.key === k)).filter(Boolean);
+            if (picked.length < 2) return;
+            state.merging = true; render();
+            try {
+                const songs = [], seen = new Set();
+                let dup = 0, fail = 0;
+                for (const entry of picked) {
+                    let list = [];
+                    if (Array.isArray(entry.songs)) {
+                        list = entry.songs;
+                    } else {
+                        try {
+                            const r = await folium.rpc.call('discoverSongs', { source: entry.source, kind: entry.kind, id: entry.id });
+                            const rem = new Set(Array.isArray(entry.removed) ? entry.removed : []);
+                            list = (r.songs || []).filter(s => !rem.has(`${entry.source}:${s.id}`)).map(s => ({ ...s, source: entry.source }));
+                            const have = new Set(list.map(s => `${s.source}:${s.id}`));
+                            for (const s of Array.isArray(entry.added) ? entry.added : []) {
+                                const k = `${s.source}:${s.id}`;
+                                if (!have.has(k)) { have.add(k); list.push(s); }
+                            }
+                        } catch { fail++; continue; }
+                    }
+                    for (const s of list) {
+                        const dk = dedupeKey(s.name, splitArtistNames(s.singer));
+                        if (seen.has(dk)) { dup++; continue; }
+                        seen.add(dk);
+                        songs.push(s);
+                    }
                 }
-                return;
-            }
-            if (view === 'search') { render(); return; }
-            if (view === 'sources') {
-                state.scriptsLoading = true; state.editor = null;
-                render();
-                state.scripts = await refreshScriptOptions();
-                state.scriptsLoading = false;
-                render();
-                return;
-            }
-            resetDiscover();
-            render();
-            if (view === 'recommend' && src === 'qs') { await loadFeed(); return; }
-            try {
-                const kind = discoverKind();
-                const cats = await loadCats(src, kind);
-                if (state.src !== src || state.view !== view) return;
-                state.cats = cats;
-                state.cat = cats.length ? cats[0].id : '';
-            } catch { /* 分类失败仍可加载默认列表 */ }
-            await loadLists(true);
-        };
-
-        const filteredSearchItems = () => state.searchItems.filter(s => {
-            if (state.searchSrcFilter.length) {
-                const p = splitId(s.id);
-                if (!p || !state.searchSrcFilter.includes(p.src)) return false;
-            }
-            if (state.searchSingerFilter && !(s.artists || []).includes(state.searchSingerFilter)) return false;
-            return true;
-        });
-
-        const doSearch = async (reset) => {
-            const q = state.query.trim();
-            if (!q) return;
-            if (reset) {
-                state.searchItems = []; state.searchOffset = 0; state.searchHasMore = false;
-                state.searchSrcFilter = []; state.searchSingerFilter = '';
-                state.searchFilteredCount = 0; state.searchDemotedCount = 0; state.searchFilterReasons = {};
-            }
-            state.searching = true; state.error = '';
-            render();
-            try {
-                const r = await mergedSearch(q, { limit: 30, offset: state.searchOffset });
-                state.searchItems = reset ? r.items : state.searchItems.concat(r.items);
-                state.searchOffset += r.items.length;
-                state.searchHasMore = r.hasMore;
-                state.searchFilteredCount = r.filteredCount || 0;
-                state.searchDemotedCount = r.demotedCount || 0;
-                state.searchFilterReasons = r.filterReasons || {};
-                if (!state.searchItems.length && !state.searchFilteredCount) state.error = '没有搜索到结果';
+                if (!songs.length) throw new Error('选中的收藏里没有可用歌曲');
+                const names = picked.map(x => x.name || x.id);
+                const title = names.length <= 2 ? `合并：${names.join(' + ')}` : `合并：${names[0]} 等 ${names.length} 个`;
+                const picUrl = (picked.find(x => x.picUrl) || {}).picUrl || (songs[0] && songs[0].picUrl) || '';
+                const entry = await folium.rpc.call('saveMergedList', { name: title, picUrl, songs });
+                state.myLists = [entry].concat(state.myLists.filter(x => x.key !== entry.key));
+                state.myMerge = false; state.mySel = [];
+                notifySourceChanged();
+                toast(`已合并 ${songs.length} 首${dup ? `（去重 ${dup} 首）` : ''}${fail ? `，${fail} 个读取失败` : ''}，已同步到「汇声」曲库`);
             } catch (e) {
-                state.error = `搜索失败：${e && e.message}`;
+                toast(`合并失败：${(e && e.message) || e}`);
+            } finally {
+                state.merging = false; render();
             }
-            state.searching = false;
+        };
+
+        const commitRename = async (key) => {
+            const name = state.renameText.trim();
+            if (!name) { toast('名称不能为空'); return; }
+            try {
+                const entry = await folium.rpc.call('updateMyList', { key, name });
+                state.myLists = state.myLists.map(x => x.key === key ? entry : x);
+                state.renamingKey = '';
+                notifySourceChanged();
+                toast('已改名');
+            } catch (e) { toast(`改名失败：${e && e.message}`); }
             render();
         };
 
-        const cardEl = (item) => {
-            const card = el('button', 'lx-card');
-            if (item.picUrl) {
-                const img = el('img');
-                img.loading = 'lazy';
-                img.src = item.picUrl;
-                img.onerror = () => img.remove();
-                card.appendChild(img);
-            }
-            card.appendChild(el('div', 'lx-cardname', item.name || '未命名'));
-            const sub = item.playCount ? `${fmtCount(item.playCount)}播放` : (item.trackCount ? `${item.trackCount}首` : (item.desc || item.tag || ''));
-            card.appendChild(el('div', 'lx-cardsub', sub));
-            card.onclick = () => openCol(item, state.view === 'album' ? 'album' : 'playlist');
-            return card;
+        const enterView = async () => {
+            if (state.view === 'sources') { await loadScripts(); return; }
+            if (state.view === 'tools') { await loadMyLists(); }
         };
 
         const renderNow = () => {
             for (const n of Array.from(root.children)) if (n !== style && n !== toastEl) n.remove();
 
             const head = el('div', 'lx-head');
-            head.appendChild(el('span', 'lx-title', 'Polyphonia · 汇声'));
+            head.appendChild(el('span', 'lx-title', 'Polyphonia · 汇声管理'));
             const ready = Boolean(settings.get().enabled) && Boolean(status && status.ready);
-            // 脚本名称只在音源页露出；其他页仅保留不含名称的未就绪警告
-            if (state.view === 'sources' || !ready) {
-                head.appendChild(el('span', `lx-chip${ready ? '' : ' bad'}`, ready ? `脚本：${status.scriptName || '就绪'}` : '脚本未就绪'));
-            }
+            head.appendChild(el('span', `lx-chip${ready ? '' : ' bad'}`, ready ? `脚本：${status.scriptName || status.scriptFile || '就绪'}` : '脚本未就绪'));
             const tabs = el('div', 'lx-tabs');
-            for (const [v, label] of [['my', '我的'], ['charts', '榜单'], ['recommend', '推荐'], ['playlist', '歌单'], ['album', '专辑'], ['search', '搜索'], ['sources', '音源']]) {
+            for (const [v, label] of [['sources', '音源与设置'], ['tools', '歌单工具']]) {
                 const b = el('button', `lx-tab${state.view === v ? ' on' : ''}`, label);
                 b.onclick = () => { if (state.view === v) return; state.view = v; void enterView(); };
                 tabs.appendChild(b);
@@ -1306,125 +1544,10 @@ export default async function activate(folium) {
             head.appendChild(tabs);
             root.appendChild(head);
 
-            if (state.view !== 'search' && state.view !== 'sources' && state.view !== 'my') {
-                const plats = el('div', 'lx-plats');
-                for (const s of SRC_ORDER) {
-                    const b = el('button', `lx-plat${state.src === s ? ' on' : ''}`, PLATFORMS[s].label);
-                    b.onclick = () => { if (state.src === s) return; state.src = s; void enterView(); };
-                    plats.appendChild(b);
-                }
-                root.appendChild(plats);
-            }
+            root.appendChild(el('div', 'lx-banner', '榜单、推荐、热门歌单、热门专辑、电台、聚合搜索与红心收藏均已整合至顶部原生「汇声」曲库；此页仅保留音源脚本管理、偏好设置及链接导入/合并/导出工具。'));
 
-            if (state.view === 'charts') {
-                const body = el('div', 'lx-body');
-                const boardsCol = el('div', 'lx-boards');
-                for (const b of state.boards || []) {
-                    const btn = el('button', `lx-board${state.boardId === b.id ? ' on' : ''}`, b.name);
-                    btn.onclick = () => loadChart(state.src, b.id, b.name);
-                    boardsCol.appendChild(btn);
-                }
-                body.appendChild(boardsCol);
-                const main = el('div', 'lx-main');
-                const toolbar = el('div', 'lx-toolbar');
-                toolbar.appendChild(el('span', 'lx-boardname', state.boardName || '选择榜单'));
-                toolbar.appendChild(el('span', 'lx-count', state.songs.length ? `${state.songs.length} 首` : ''));
-                const spacer = el('span'); spacer.style.flex = '1'; toolbar.appendChild(spacer);
-                const bAll = el('button', 'lx-btn', '播放全部');
-                bAll.disabled = !state.songs.length;
-                bAll.onclick = () => playAll(state.songs.map(s => s.id));
-                toolbar.appendChild(bAll);
-                main.appendChild(toolbar);
-                main.appendChild(songListEl(state.songs, state.loading, state.error, '暂无歌曲'));
-                body.appendChild(main);
-                root.appendChild(body);
-            } else if (state.view === 'search') {
-                const main = el('div', 'lx-main');
-                const bar = el('div', 'lx-searchbar');
-                const input = el('input', 'lx-input');
-                input.placeholder = `聚合搜索（${enabledSrcs().map(s => PLATFORMS[s].short).join(' + ') || '未启用任何平台'}）`;
-                input.value = state.query;
-                input.onkeydown = (e) => { if (e.key === 'Enter') { state.query = input.value; doSearch(true); } };
-                const bGo = el('button', 'lx-btn', '搜索');
-                bGo.onclick = () => { state.query = input.value; doSearch(true); };
-                bar.appendChild(input);
-                bar.appendChild(bGo);
-                main.appendChild(bar);
-                if (originalPriorityOn() && (state.searchFilteredCount || state.searchDemotedCount)) {
-                    const notes = [];
-                    if (state.searchFilteredCount) {
-                        const reasons = Object.entries(state.searchFilterReasons || {}).sort((a, b) => b[1] - a[1]).slice(0, 3)
-                            .map(([key, count]) => `${filterReasonLabels[key] || '杂乱版本'} ${count}`).join('、');
-                        notes.push(`已过滤 ${state.searchFilteredCount} 个杂乱版本${reasons ? `（${reasons}）` : ''}`);
-                    }
-                    if (state.searchDemotedCount) notes.push(`${state.searchDemotedCount} 个现场/改编版本已排到后面`);
-                    main.appendChild(el('div', 'lx-note', `${notes.join('；')}。可在「音源 → 偏好设置」关闭原唱优先。`));
-                }
-                const fItems = filteredSearchItems();
-                const toolbar = el('div', 'lx-toolbar');
-                toolbar.appendChild(el('span', 'lx-count', state.searchItems.length
-                    ? `${fItems.length}${fItems.length !== state.searchItems.length ? `/${state.searchItems.length}` : ''} 首结果`
-                    : ''));
-                const spacer = el('span'); spacer.style.flex = '1'; toolbar.appendChild(spacer);
-                const bAll = el('button', 'lx-btn', '播放全部');
-                bAll.disabled = !fItems.length;
-                bAll.onclick = () => playAll(fItems.map(s => s.id));
-                toolbar.appendChild(bAll);
-                main.appendChild(toolbar);
-                if (state.searchItems.length) {
-                    const fbar = el('div', 'lx-cats');
-                    const srcCounts = {};
-                    for (const s of state.searchItems) {
-                        const p = splitId(s.id);
-                        if (p) srcCounts[p.src] = (srcCounts[p.src] || 0) + 1;
-                    }
-                    const bAllSrc = el('button', `lx-cat${state.searchSrcFilter.length ? '' : ' on'}`, '全部平台');
-                    bAllSrc.onclick = () => { state.searchSrcFilter = []; render(); };
-                    fbar.appendChild(bAllSrc);
-                    for (const s of SRC_ORDER) {
-                        if (!srcCounts[s]) continue;
-                        const on = state.searchSrcFilter.includes(s);
-                        const b = el('button', `lx-cat${on ? ' on' : ''}`, `${PLATFORMS[s].short} ${srcCounts[s]}`);
-                        b.onclick = () => {
-                            state.searchSrcFilter = on ? state.searchSrcFilter.filter(x => x !== s) : state.searchSrcFilter.concat(s);
-                            render();
-                        };
-                        fbar.appendChild(b);
-                    }
-                    const singerCounts = new Map();
-                    for (const s of state.searchItems) for (const a of s.artists || []) singerCounts.set(a, (singerCounts.get(a) || 0) + 1);
-                    const singers = [...singerCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 40).map(x => x[0]);
-                    if (state.searchSingerFilter && !singers.includes(state.searchSingerFilter)) singers.unshift(state.searchSingerFilter);
-                    const sel = el('select', 'lx-select');
-                    const oAll = el('option');
-                    oAll.value = ''; oAll.textContent = '全部歌手';
-                    sel.appendChild(oAll);
-                    for (const a of singers) {
-                        const o = el('option');
-                        o.value = a; o.textContent = `${a} (${singerCounts.get(a) || 0})`;
-                        sel.appendChild(o);
-                    }
-                    sel.value = state.searchSingerFilter;
-                    sel.onchange = () => { state.searchSingerFilter = sel.value; render(); };
-                    fbar.appendChild(sel);
-                    main.appendChild(fbar);
-                }
-                const list = songListEl(fItems, state.searching, state.error,
-                    state.searchItems.length ? '没有符合筛选条件的结果'
-                        : state.searchFilteredCount ? '原唱优先已过滤全部结果，可到「音源 → 偏好设置」关闭后查看'
-                            : '输入关键词，同时搜索多个平台；支持「歌名 歌手」组合提高准确度');
-                if (state.searchHasMore && state.searchItems.length) {
-                    const foot = el('div', 'lx-foot');
-                    const more = el('button', 'lx-btn ghost', state.searching ? '加载中…' : '加载更多');
-                    more.disabled = state.searching;
-                    more.onclick = () => doSearch(false);
-                    foot.appendChild(more);
-                    list.appendChild(foot);
-                }
-                main.appendChild(list);
-                root.appendChild(main);
-            } else if (state.view === 'sources') {
-                const main = el('div', 'lx-main');
+            const main = el('div', 'lx-main');
+            if (state.view === 'sources') {
                 if (state.editor) {
                     const tb = el('div', 'lx-toolbar');
                     const bCancel = el('button', 'lx-btn ghost', '取消');
@@ -1457,7 +1580,7 @@ export default async function activate(folium) {
                     main.appendChild(ta);
                 } else {
                     const tb = el('div', 'lx-toolbar');
-                    tb.appendChild(el('span', 'lx-boardname', '音源管理'));
+                    tb.appendChild(el('span', 'lx-boardname', '音源脚本'));
                     tb.appendChild(el('span', 'lx-count', state.scripts.length ? `${state.scripts.length} 个脚本` : ''));
                     const sp = el('span'); sp.style.flex = '1'; tb.appendChild(sp);
                     const fileInput = el('input');
@@ -1484,11 +1607,11 @@ export default async function activate(folium) {
                     bImport.onclick = () => fileInput.click();
                     tb.appendChild(bImport);
                     main.appendChild(tb);
-                    main.appendChild(el('div', 'lx-note', '插件本体不含任何音源，脚本单独保存在模组数据目录（可单独分享插件）。导入后点「设为当前」启用；「编辑」可直接修改脚本内容，保存后自动重载。'));
                     main.appendChild(fileInput);
+
                     const list = el('div', 'lx-list');
                     if (state.scriptsLoading && !state.scripts.length) list.appendChild(el('div', 'lx-msg', '加载中…'));
-                    else if (!state.scripts.length) list.appendChild(el('div', 'lx-msg', '还没有音源脚本：点右上角「导入本地脚本」选择 .js 文件'));
+                    else if (!state.scripts.length) list.appendChild(el('div', 'lx-msg', '还没有音源脚本：点右上角「导入本地脚本」选择 .js 文件（也可在 Ctrl+K 命令面板直接导入）'));
                     else for (const s of state.scripts) {
                         const row = el('div', 'lx-script');
                         const meta = el('div', 'lx-scriptmeta');
@@ -1528,12 +1651,12 @@ export default async function activate(folium) {
                         list.appendChild(row);
                     }
                     main.appendChild(list);
+
                     const stb = el('div', 'lx-toolbar');
                     stb.appendChild(el('span', 'lx-boardname', '偏好设置'));
                     main.appendChild(stb);
-                    main.appendChild(el('div', 'lx-note', '设置保存在模组数据目录，旧版设置页的选项已自动迁移到这里。'));
                     const slist = el('div', 'lx-list');
-                    const row = (name, sub, control) => {
+                    const settingRow = (name, sub, control) => {
                         const r = el('div', 'lx-script');
                         const meta = el('div', 'lx-scriptmeta');
                         meta.appendChild(el('div', 'lx-scriptname', name));
@@ -1562,176 +1685,113 @@ export default async function activate(folium) {
                         sel.onchange = () => settings.set({ [key]: sel.value });
                         return sel;
                     };
-                    row('启用自定义源', '关闭后聚合搜索与播放不再使用自定义音源', toggle('enabled'));
-                    row('首选音质', '脚本不支持时自动降档：母带 → Hi-Res → FLAC 24bit → FLAC → 320k → 128k', selOf('quality', QUALITY_OPTIONS));
-                    row('播放失败自动换源', '当前平台解析失败时，自动在其他已启用平台搜索同名歌曲重试', toggle('autoSwitch'));
-                    row('原唱优先', '六平台搜索与自动换源统一过滤翻唱、DJ/Remix、伴奏、UGC、片段及歌手不匹配；现场等版本保留但降权', toggle('originalPriority'));
-                    for (const s of SRC_ORDER) row(`搜索包含${PLATFORMS[s].label}`, '', toggle(`search${s[0].toUpperCase()}${s.slice(1)}`));
+                    settingRow('启用自定义源', '关闭后不再参与搜索、曲库展示与播放解析', toggle('enabled'));
+                    settingRow('首选音质', '脚本不支持时自动降档：母带 → Hi-Res → FLAC 24bit → FLAC → 320k → 128k', selOf('quality', QUALITY_OPTIONS));
+                    settingRow('播放失败自动换源', '当前平台解析失败时，自动在其他已启用平台搜索同名歌曲重试', toggle('autoSwitch'));
+                    settingRow('原唱优先', '六平台搜索与自动换源统一过滤翻唱、DJ/Remix、伴奏、UGC、片段及歌手不匹配', toggle('originalPriority'));
+                    for (const s of SRC_ORDER) settingRow(`启用${PLATFORMS[s].label}`, '控制该平台是否出现在原生「汇声」探索与聚合搜索中', toggle(`search${s[0].toUpperCase()}${s.slice(1)}`));
                     main.appendChild(slist);
                 }
-                root.appendChild(main);
-            } else if (state.col) {
-                const main = el('div', 'lx-main');
-                const ch = el('div', 'lx-colhead');
-                const back = el('button', 'lx-btn ghost', '← 返回');
-                back.onclick = () => { state.col = null; state.colSongs = []; state.colMyKey = null; state.error = ''; render(); };
-                ch.appendChild(back);
-                if (state.col.picUrl) {
-                    const img = el('img');
-                    img.src = state.col.picUrl;
-                    img.onerror = () => img.remove();
-                    ch.appendChild(img);
-                }
-                const info = el('div', 'lx-colinfo');
-                const csrc = state.colSrc || state.src;
-                info.appendChild(el('div', 'lx-colname', state.col.name || '列表'));
-                const kindLabel = state.col.kind === 'merged' ? '合并歌单' : state.col.kind === 'like' ? '我喜欢' : state.col.kind === 'local' ? '本地歌单' : (PLATFORMS[csrc] ? PLATFORMS[csrc].label : csrc);
-                info.appendChild(el('div', 'lx-colsub', `${kindLabel}${state.colTotal ? ` · ${state.colTotal} 首` : ''}`));
-                ch.appendChild(info);
-                const myKey = `${csrc}:${state.col.kind}:${state.col.id}`;
-                const saved = state.myLists.some(x => x.key === myKey);
-                const bFav = el('button', 'lx-btn ghost', saved ? '已收藏 ✓' : '收藏');
-                bFav.onclick = async () => {
-                    if (saved) {
-                        await folium.rpc.call('removeMyList', { key: myKey }).catch(() => {});
-                        state.myLists = state.myLists.filter(x => x.key !== myKey);
-                        if (state.colMyKey === myKey) state.colMyKey = null;
-                        toast('已取消收藏');
-                    } else {
-                        try {
-                            const entry = await folium.rpc.call('saveMyList', {
-                                source: csrc, kind: state.col.kind, id: state.col.id,
-                                name: state.col.name || '', picUrl: state.col.picUrl || '', total: state.colTotal,
-                            });
-                            state.myLists = [entry].concat(state.myLists.filter(x => x.key !== entry.key));
-                            toast('已收藏到「我的」');
-                        } catch (e) { toast(`收藏失败：${e && e.message}`); }
-                    }
-                    render();
-                };
-                ch.appendChild(bFav);
-                const bAll = el('button', 'lx-btn', '播放全部');
-                bAll.disabled = !state.colSongs.length;
-                bAll.onclick = () => playAll(state.colSongs.map(s => s.id));
-                ch.appendChild(bAll);
-                main.appendChild(ch);
-                main.appendChild(songListEl(state.colSongs, state.colLoading, state.error, '暂无歌曲', state.colMyKey ? (s) => void removeSongFromCol(s) : null));
-                root.appendChild(main);
             } else {
-                const main = el('div', 'lx-main');
-                const isPlaylistTab = state.view === 'playlist';
-                const isAlbumTab = state.view === 'album';
-                if (isPlaylistTab || isAlbumTab || state.view === 'my') {
-                    const imp = el('div', 'lx-import');
-                    const input = el('input', 'lx-input');
-                    input.placeholder = '粘贴歌单/专辑链接或分享口令（网易云/QQ/酷狗/酷我/咪咕/汽水）';
-                    input.value = state.importText;
-                    input.oninput = () => { state.importText = input.value; };
-                    input.onkeydown = (e) => { if (e.key === 'Enter') doImport(); };
-                    const bImp = el('button', 'lx-btn', state.importing ? '导入中…' : '导入');
-                    bImp.disabled = state.importing;
-                    bImp.onclick = () => doImport();
-                    imp.appendChild(input);
-                    imp.appendChild(bImp);
-                    main.appendChild(imp);
+                const imp = el('div', 'lx-import');
+                const input = el('input', 'lx-input');
+                input.placeholder = '粘贴歌单/专辑链接或分享口令（网易云/QQ/酷狗/酷我/咪咕/汽水）';
+                input.value = state.importText;
+                input.oninput = () => { state.importText = input.value; };
+                input.onkeydown = (e) => { if (e.key === 'Enter') void doImport(); };
+                const bImp = el('button', 'lx-btn', state.importing ? '导入中…' : '导入到汇声曲库');
+                bImp.disabled = state.importing;
+                bImp.onclick = () => void doImport();
+                imp.appendChild(input);
+                imp.appendChild(bImp);
+                main.appendChild(imp);
+
+                const mt = el('div', 'lx-toolbar');
+                mt.appendChild(el('span', 'lx-boardname', '已同步歌单 / 专辑'));
+                mt.appendChild(el('span', 'lx-count', `${state.myLists.length} 项`));
+                const sp = el('span'); sp.style.flex = '1'; mt.appendChild(sp);
+                const bMerge = el('button', `lx-btn sm${state.myMerge ? '' : ' ghost'}`, state.myMerge ? '退出合并' : '合并歌单');
+                bMerge.onclick = () => { state.myMerge = !state.myMerge; state.mySel = []; state.renamingKey = ''; render(); };
+                mt.appendChild(bMerge);
+                if (state.myMerge) {
+                    const bDo = el('button', 'lx-btn sm', state.merging ? '合并中…' : `合并所选（${state.mySel.length}）`);
+                    bDo.disabled = state.merging || state.mySel.length < 2;
+                    bDo.onclick = () => void doMerge();
+                    mt.appendChild(bDo);
                 }
-                if (state.view === 'my') {
-                    const mt = el('div', 'lx-toolbar');
-                    const bNew = el('button', 'lx-btn sm ghost', '新建歌单');
-                    bNew.onclick = () => { state.creatingList = !state.creatingList; state.newListName = ''; render(); };
-                    mt.appendChild(bNew);
-                    const bMerge = el('button', `lx-btn sm${state.myMerge ? '' : ' ghost'}`, state.myMerge ? '退出合并' : '合并歌单');
-                    bMerge.onclick = () => { state.myMerge = !state.myMerge; state.mySel = []; state.renamingKey = ''; render(); };
-                    mt.appendChild(bMerge);
-                    if (state.myMerge) {
-                        mt.appendChild(el('span', 'lx-note', '勾选至少两个收藏，去重后合并为一个新收藏（原收藏保留）'));
-                        const bDo = el('button', 'lx-btn sm', state.merging ? '合并中…' : `合并所选（${state.mySel.length}）`);
-                        bDo.disabled = state.merging || state.mySel.length < 2;
-                        bDo.onclick = () => void doMerge();
-                        mt.appendChild(bDo);
-                    }
-                    main.appendChild(mt);
-                    if (state.creatingList) {
-                        const cr = el('div', 'lx-import');
-                        const inp = el('input', 'lx-input');
-                        inp.placeholder = '新建歌单名称';
-                        inp.value = state.newListName;
-                        inp.oninput = () => { state.newListName = inp.value; };
-                        inp.onkeydown = (e) => { if (e.key === 'Enter') void commitCreateList(); };
-                        const bOk = el('button', 'lx-btn', '创建');
-                        bOk.onclick = () => void commitCreateList();
-                        const bNo = el('button', 'lx-btn ghost', '取消');
-                        bNo.onclick = () => { state.creatingList = false; render(); };
-                        cr.appendChild(inp);
-                        cr.appendChild(bOk);
-                        cr.appendChild(bNo);
-                        main.appendChild(cr);
-                    }
-                    main.appendChild(myListsEl());
-                    root.appendChild(main);
-                } else if (state.view === 'recommend' && state.src === 'qs') {
-                    const toolbar = el('div', 'lx-toolbar');
-                    toolbar.appendChild(el('span', 'lx-boardname', '每日推荐'));
-                    toolbar.appendChild(el('span', 'lx-count', state.feedSongs.length ? `${state.feedSongs.length} 首` : ''));
-                    const spacer = el('span'); spacer.style.flex = '1'; toolbar.appendChild(spacer);
-                    const bRefresh = el('button', 'lx-btn ghost', '换一批');
-                    bRefresh.disabled = state.feedLoading;
-                    bRefresh.onclick = () => loadFeed();
-                    toolbar.appendChild(bRefresh);
-                    const bAll = el('button', 'lx-btn', '播放全部');
-                    bAll.disabled = !state.feedSongs.length;
-                    bAll.onclick = () => playAll(state.feedSongs.map(s => s.id));
-                    toolbar.appendChild(bAll);
-                    main.appendChild(toolbar);
-                    main.appendChild(songListEl(state.feedSongs, state.feedLoading, state.error, '暂无推荐'));
-                    root.appendChild(main);
+                main.appendChild(mt);
+
+                const list = el('div', 'lx-list');
+                if (!state.myLists.length) {
+                    list.appendChild(el('div', 'lx-msg', '暂无本地或导入的歌单，请在上方粘贴链接导入，或在原生「汇声」曲库中收藏'));
                 } else {
-                    if (state.cats.length > 1) {
-                        const catsRow = el('div', 'lx-cats');
-                        for (const c of state.cats) {
-                            const b = el('button', `lx-cat${state.cat === c.id ? ' on' : ''}`, c.name);
-                            b.title = c.group || '';
-                            b.onclick = () => { if (state.cat === c.id) return; state.cat = c.id; void loadLists(true); };
-                            catsRow.appendChild(b);
+                    for (const item of state.myLists) {
+                        const row = el('div', 'lx-script');
+                        if (state.myMerge) {
+                            const cb = el('input');
+                            cb.type = 'checkbox';
+                            cb.checked = state.mySel.includes(item.key);
+                            cb.onchange = () => {
+                                state.mySel = cb.checked ? state.mySel.concat(item.key) : state.mySel.filter(k => k !== item.key);
+                                render();
+                            };
+                            row.appendChild(cb);
                         }
-                        main.appendChild(catsRow);
-                    }
-                    if (state.view === 'playlist' && state.src === 'qs') {
-                        const bar = el('div', 'lx-searchbar');
-                        const input = el('input', 'lx-input');
-                        input.placeholder = '搜索歌单关键词，如：热门 / 粤语 / 周杰伦';
-                        input.value = state.qsKeyword;
-                        input.onkeydown = (e) => { if (e.key === 'Enter') { state.qsKeyword = input.value.trim() || '热门'; state.cat = state.qsKeyword; void loadLists(true); } };
-                        const bGo = el('button', 'lx-btn', '搜索歌单');
-                        bGo.onclick = () => { state.qsKeyword = input.value.trim() || '热门'; state.cat = state.qsKeyword; void loadLists(true); };
-                        bar.appendChild(input);
-                        bar.appendChild(bGo);
-                        main.appendChild(bar);
-                    }
-                    if (state.unsupported) {
-                        main.appendChild(el('div', 'lx-msg', state.unsupported));
-                    } else {
-                        const grid = el('div', 'lx-grid');
-                        if (state.listLoading && !state.lists.length) grid.appendChild(el('div', 'lx-msg', '加载中…'));
-                        else if (state.error && !state.lists.length) grid.appendChild(el('div', 'lx-msg err', state.error));
-                        else if (!state.lists.length) grid.appendChild(el('div', 'lx-msg', '暂无内容'));
-                        else {
-                            for (const item of state.lists) grid.appendChild(cardEl(item));
-                            if (state.listHasMore) {
-                                const foot = el('div', 'lx-foot');
-                                foot.style.gridColumn = '1 / -1';
-                                const more = el('button', 'lx-btn ghost', state.listLoading ? '加载中…' : '加载更多');
-                                more.disabled = state.listLoading;
-                                more.onclick = () => loadLists(false);
-                                foot.appendChild(more);
-                                grid.appendChild(foot);
+                        const meta = el('div', 'lx-scriptmeta');
+                        if (state.renamingKey === item.key) {
+                            const inp = el('input', 'lx-input');
+                            inp.value = state.renameText;
+                            inp.oninput = () => { state.renameText = inp.value; };
+                            inp.onkeydown = (e) => {
+                                if (e.key === 'Enter') void commitRename(item.key);
+                                if (e.key === 'Escape') { state.renamingKey = ''; render(); }
+                            };
+                            meta.appendChild(inp);
+                        } else {
+                            meta.appendChild(el('div', 'lx-scriptname', item.name || item.id));
+                            const tag = item.kind === 'like' ? '我喜欢' : item.kind === 'local' ? '本地歌单' : item.kind === 'merged' ? '合并歌单' : `${(PLATFORMS[item.source] && PLATFORMS[item.source].short) || item.source} · ${item.kind === 'album' ? '专辑' : '歌单'}`;
+                            meta.appendChild(el('div', 'lx-scriptsub', `${tag} · ${shownTotalOf(item)} 首`));
+                        }
+                        row.appendChild(meta);
+                        const acts = el('div', 'lx-acts');
+                        if (state.renamingKey === item.key) {
+                            const bOk = el('button', 'lx-btn sm', '确定');
+                            bOk.onclick = () => void commitRename(item.key);
+                            const bNo = el('button', 'lx-btn sm ghost', '取消');
+                            bNo.onclick = () => { state.renamingKey = ''; render(); };
+                            acts.appendChild(bOk);
+                            acts.appendChild(bNo);
+                        } else {
+                            const bExp = el('button', 'lx-btn sm ghost', '导出');
+                            bExp.onclick = async () => {
+                                try {
+                                    const r = await folium.rpc.call('exportMyList', { key: item.key });
+                                    toast(`已导出 ${r.total} 首到 ${r.file}`);
+                                } catch (e) { toast(`导出失败：${e && e.message}`); }
+                            };
+                            acts.appendChild(bExp);
+                            if (item.kind !== 'like') {
+                                const bRen = el('button', 'lx-btn sm ghost', '改名');
+                                bRen.onclick = () => { state.renamingKey = item.key; state.renameText = item.name || ''; render(); };
+                                const bDel = el('button', 'lx-btn sm ghost', '删除');
+                                bDel.onclick = async () => {
+                                    await folium.rpc.call('removeMyList', { key: item.key }).catch(() => {});
+                                    state.myLists = state.myLists.filter(x => x.key !== item.key);
+                                    notifySourceChanged();
+                                    toast('已删除');
+                                    render();
+                                };
+                                acts.appendChild(bRen);
+                                acts.appendChild(bDel);
                             }
                         }
-                        main.appendChild(grid);
+                        row.appendChild(acts);
+                        list.appendChild(row);
                     }
-                    root.appendChild(main);
                 }
+                main.appendChild(list);
             }
+            root.appendChild(main);
             root.appendChild(toastEl);
             if (uiScroll.length) {
                 const applyScroll = (n) => {
@@ -1767,233 +1827,65 @@ export default async function activate(folium) {
         };
     };
 
-    // ---- 播放页收藏（进度条按钮 + 播放器面板标签）----
-    let listsGetter = null, listsSync = null;
-    const readLists = async () => {
-        if (listsGetter) return listsGetter();
-        const v = await folium.rpc.call('myLists');
-        return Array.isArray(v) ? v : [];
-    };
-    const refreshLists = async () => {
-        const v = await folium.rpc.call('myLists');
-        const lists = Array.isArray(v) ? v : [];
-        if (listsSync) listsSync(lists);
-        return lists;
-    };
-    const currentRawSong = async () => {
-        try {
-            const st = await folium.playback.getState();
-            const s = st && st.song;
-            if (!s) return null;
-            // 旧宿主 ref 是 {source,id} 的 JSON 串；现宿主 ref 为 song-xxx 不透明句柄，需靠 source+id 识别
-            let pid = null;
-            if (typeof s.ref === 'string' && s.ref.charAt(0) === '{') {
-                const ref = JSON.parse(s.ref);
-                if (ref && ref.source === PROVIDER_SOURCE) pid = String(ref.id);
-            } else if (s.source === PROVIDER_SOURCE && s.id !== undefined && s.id !== null) {
-                pid = String(s.id);
-            }
-            if (!pid) return null;
-            const p = splitId(pid);
-            if (!p || !PLATFORMS[p.src]) return null;
-            const cached = metaCache.get(pid);
-            if (cached) return { ...cached, source: p.src };
-            return {
-                id: p.hostId, name: s.title || '', singer: s.artist || (s.artists || []).join(' / '),
-                picUrl: s.coverUrl || '', intervalSec: s.durationMs ? Math.round(s.durationMs / 1000) : 0,
-                albumName: s.album || '', source: p.src,
-            };
-        } catch { return null; }
-    };
-    const shownTotalOf = (item) => Array.isArray(item.songs) ? (item.total || 0)
-        : Math.max(0, (item.total || 0) - (item.removed || []).length) + (item.added || []).length;
-    const collectCurrent = async (key) => {
-        const raw = await currentRawSong();
-        if (!raw) { hostToast('当前没有正在播放的汇声音源歌曲'); return null; }
-        try {
-            const r = await folium.rpc.call('addSongToList', { key, song: raw });
-            await refreshLists();
-            hostToast(r.inserted ? `已收藏到「${r.entry.name}」` : `已在「${r.entry.name}」中`);
-            return r;
-        } catch (e) { hostToast(`收藏失败：${e && e.message}`); return null; }
-    };
-    const toggleLikeCurrent = async () => {
-        const raw = await currentRawSong();
-        if (!raw) { hostToast('当前没有正在播放的汇声音源歌曲'); return; }
-        try {
-            const like = await folium.rpc.call('ensureLikeList');
-            const k = `${raw.source}:${raw.id}`;
-            if ((like.songs || []).some(s => `${s.source}:${s.id}` === k)) {
-                await folium.rpc.call('updateMyList', { key: like.key, songs: like.songs.filter(s => `${s.source}:${s.id}` !== k) });
-                hostToast('已从我喜欢移除');
-            } else {
-                await folium.rpc.call('addSongToList', { key: like.key, song: raw });
-                hostToast('已加入我喜欢');
-            }
-            await refreshLists();
-        } catch (e) { hostToast(`操作失败：${e && e.message}`); }
-    };
-    const mountProgressButton = (container, ctx, kind) => {
-        const SVG_NS = 'http://www.w3.org/2000/svg';
-        const btn = document.createElement('button');
-        btn.style.cssText = 'display:inline-flex;align-items:center;gap:4px;background:transparent;border:0;cursor:pointer;padding:4px 6px;font-size:12px;font-weight:500;line-height:1;opacity:.6;transition:opacity .15s ease,color .2s ease,transform .1s ease;';
-        const icon = document.createElementNS(SVG_NS, 'svg');
-        icon.setAttribute('viewBox', '0 0 24 24');
-        icon.setAttribute('width', '15');
-        icon.setAttribute('height', '15');
-        icon.style.cssText = 'display:block;flex:none;';
-        const shape = document.createElementNS(SVG_NS, 'path');
-        shape.setAttribute('d', kind === 'like'
-            ? 'M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z'
-            : 'm19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z');
-        shape.setAttribute('fill', 'none');
-        shape.setAttribute('stroke', 'currentColor');
-        shape.setAttribute('stroke-width', '2');
-        shape.setAttribute('stroke-linecap', 'round');
-        shape.setAttribute('stroke-linejoin', 'round');
-        icon.appendChild(shape);
-        btn.appendChild(icon);
-        if (kind === 'collect') btn.appendChild(document.createElement('span')).textContent = '收藏';
-        container.appendChild(btn);
-        let alive = true, liked = false, hovered = false;
-        const getColors = () => { try { return (ctx && ctx.getColors && ctx.getColors()) || {}; } catch { return {}; } };
-        const paintOpacity = () => { btn.style.opacity = hovered || liked ? '1' : '.6'; };
-        const paint = async () => {
-            if (!alive) return;
-            const c = getColors();
-            const text = c.text || 'inherit';
-            if (kind === 'collect') {
-                btn.style.color = text;
-                btn.title = '收藏当前歌曲到指定歌单';
-                paintOpacity();
-                return;
-            }
-            const raw = await currentRawSong();
-            const lists = await readLists();
-            const like = lists.find(x => x.kind === 'like');
-            liked = Boolean(raw && like && (like.songs || []).some(s => `${s.source}:${s.id}` === `${raw.source}:${raw.id}`));
-            shape.setAttribute('fill', liked ? 'currentColor' : 'none');
-            btn.style.color = liked ? (c.fill || text) : text;
-            btn.title = liked ? '从我喜欢移除' : '加入我喜欢';
-            paintOpacity();
-        };
-        btn.onmouseenter = () => { hovered = true; paintOpacity(); };
-        btn.onmouseleave = () => { hovered = false; paintOpacity(); };
-        btn.onmousedown = () => { btn.style.transform = 'scale(.92)'; };
-        btn.onmouseup = () => { btn.style.transform = ''; };
-        btn.onclick = () => {
-            if (kind === 'collect') {
-                try {
-                    // 宿主面板只在播放页渲染，首页开面板会隐藏首页却看不到面板；navigateToPlayer 无幂等守卫，仅在非播放页时跳转
-                    if (window.location.hash !== '#player') folium.ui.navigate('player');
-                    folium.ui.openPlayerPanel('collect');
-                } catch { /* 旧宿主无面板接口 */ }
-                return;
-            }
-            void toggleLikeCurrent().then(paint);
-        };
-        // Folium 2 移除了 ctx.subscribe（调用会弹弃用警告），优先 onChange；1.7 无 onChange 时回退，另有 1.5s 轮询兜底
-        const listen = ctx && (ctx.onChange || ctx.subscribe);
-        const unsub = listen ? listen.call(ctx, () => void paint()) : null;
-        const timer = setInterval(() => void paint(), 1500);
-        void paint();
-        return () => {
-            alive = false; clearInterval(timer);
-            if (typeof unsub === 'function') unsub();
-            btn.remove();
-        };
-    };
-    const mountCollectPanel = (container) => {
-        const root = document.createElement('div');
-        root.style.cssText = 'padding:12px;display:flex;flex-direction:column;gap:8px;color:inherit;font-size:13px;';
-        container.appendChild(root);
-        let alive = true, painting = false;
-        const rowBtn = (label, sub) => {
-            const b = document.createElement('button');
-            b.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;border:1px solid rgba(128,128,128,.35);background:transparent;color:inherit;cursor:pointer;text-align:left;font-size:13px;';
-            b.appendChild(document.createElement('span')).textContent = label;
-            b.appendChild(document.createElement('span')).textContent = sub || '';
-            return b;
-        };
-        const paint = async () => {
-            if (!alive || painting) return;
-            painting = true;
-            try {
-                const raw = await currentRawSong();
-                const lists = await readLists();
-                while (root.children.length) root.children[0].remove();
-                const head = document.createElement('div');
-                head.style.cssText = 'font-size:14px;font-weight:600;';
-                head.textContent = raw ? `${raw.name} - ${raw.singer || '未知歌手'}` : '当前没有正在播放的汇声音源歌曲';
-                root.appendChild(head);
-                root.appendChild(document.createElement('div')).textContent = '收藏当前歌曲到：';
-                const like = lists.find(x => x.kind === 'like');
-                const bLike = rowBtn('我喜欢', like ? `${shownTotalOf(like)} 首` : '首次收藏时自动创建');
-                bLike.onclick = () => void (async () => {
-                    const target = like || await folium.rpc.call('ensureLikeList');
-                    await collectCurrent(target.key);
-                    void paint();
-                })();
-                root.appendChild(bLike);
-                for (const item of lists.filter(x => x.kind !== 'like')) {
-                    const b = rowBtn(item.name || item.id, `${shownTotalOf(item)} 首`);
-                    b.onclick = () => void collectCurrent(item.key).then(paint);
-                    root.appendChild(b);
-                }
-                const createRow = document.createElement('div');
-                createRow.style.cssText = 'display:flex;gap:6px;';
-                const inp = document.createElement('input');
-                inp.placeholder = '新建歌单名称';
-                inp.style.cssText = 'flex:1;min-width:0;padding:6px 10px;border-radius:8px;border:1px solid rgba(128,128,128,.35);background:transparent;color:inherit;font-size:13px;outline:none;';
-                const bCreate = document.createElement('button');
-                bCreate.textContent = '新建并收藏';
-                bCreate.style.cssText = 'padding:6px 10px;border-radius:8px;border:1px solid rgba(128,128,128,.35);background:transparent;color:inherit;cursor:pointer;font-size:13px;';
-                bCreate.onclick = () => void (async () => {
-                    const name = inp.value.trim();
-                    if (!name) { hostToast('名称不能为空'); return; }
-                    try {
-                        const entry = await folium.rpc.call('createMyList', { name });
-                        await collectCurrent(entry.key);
-                        await refreshLists();
-                        void paint();
-                    } catch (e) { hostToast(`新建失败：${e && e.message}`); }
-                })();
-                createRow.appendChild(inp);
-                createRow.appendChild(bCreate);
-                root.appendChild(createRow);
-                root.appendChild(document.createElement('div')).textContent = '本地增删只影响本插件收藏，不修改平台歌单';
-            } finally { painting = false; }
-        };
-        const timer = setInterval(() => void paint(), 1500);
-        void paint();
-        return () => { alive = false; clearInterval(timer); root.remove(); };
-    };
-
+    // ---- 精简管理入口（脚本管理 / 链接导入 / 设置）与命令面板快捷指令 ----
     const homeTabHandle = folium.registries.homeTabs.register({
         id: 'lx-home',
-        label: L('发现', 'Discover'),
-        order: 10,
+        label: L('汇声管理', 'Polyphonia'),
+        order: 90,
         mount: mountHome,
     });
-    const progressLikeHandle = folium.registries.progressButtons && folium.registries.progressButtons.register({
-        id: 'like', slot: 'progress.trailing', order: 40, hideWhenCollapsed: true,
-        mount: (c, ctx) => mountProgressButton(c, ctx, 'like'),
-    });
-    const progressCollectHandle = folium.registries.progressButtons && folium.registries.progressButtons.register({
-        id: 'collect', slot: 'progress.trailing', order: 41, hideWhenCollapsed: true,
-        mount: (c, ctx) => mountProgressButton(c, ctx, 'collect'),
-    });
-    const panelHandle = folium.registries.playerPanelTabs && folium.registries.playerPanelTabs.register({
-        id: 'collect', label: L('汇声收藏', 'Collect'), order: 40,
-        mount: mountCollectPanel,
-    });
+
+    const commandHandles = [];
+    if (folium.registries.commands) {
+        commandHandles.push(folium.registries.commands.register({
+            id: 'open-manager',
+            label: L('打开汇声管理（音源脚本 / 链接导入 / 设置）', 'Open Polyphonia Manager'),
+            run: () => {
+                try { folium.ui.openHomeTab('lx-home'); } catch { /* ignore */ }
+            },
+        }));
+        commandHandles.push(folium.registries.commands.register({
+            id: 'import-script',
+            label: L('汇声：导入自定义音源脚本…', 'Polyphonia: Import custom source script...'),
+            run: async () => {
+                try {
+                    const res = await folium.rpc.call('pickAndImportScript');
+                    if (!res || res.cancelled) return;
+                    if (res.list) scriptOptions = scriptOptionsOf(res.list);
+                    if (res.status) {
+                        status = res.status;
+                        logScriptStatus(status);
+                    }
+                    settings.set({ script: res.file, enabled: true });
+                    notifySourceChanged();
+                    if (uiRerender) uiRerender();
+                    hostToast(`已导入并启用脚本：${res.file}`);
+                } catch (e) {
+                    hostToast(`导入脚本失败：${e && e.message}`);
+                }
+            },
+        }));
+        commandHandles.push(folium.registries.commands.register({
+            id: 'reload-script',
+            label: L('汇声：重载当前自定义音源脚本', 'Polyphonia: Reload current source script'),
+            run: async () => {
+                try {
+                    status = await folium.rpc.call('reload', { script: settings.get().script });
+                    logScriptStatus(status);
+                    notifySourceChanged();
+                    if (uiRerender) uiRerender();
+                    hostToast(status && status.ready ? `已重载脚本：${status.scriptName || status.scriptFile}` : `重载失败：${(status && status.error) || '未选择脚本'}`);
+                } catch (e) {
+                    hostToast(`重载失败：${e && e.message}`);
+                }
+            },
+        }));
+    }
 
     return () => {
         disposeSettings();
-        if (providerHandle) providerHandle.unregister();
+        if (sourceHandle) sourceHandle.unregister();
         homeTabHandle.unregister();
-        if (progressLikeHandle) progressLikeHandle.unregister();
-        if (progressCollectHandle) progressCollectHandle.unregister();
-        if (panelHandle) panelHandle.unregister();
+        for (const h of commandHandles) h.unregister();
     };
 }

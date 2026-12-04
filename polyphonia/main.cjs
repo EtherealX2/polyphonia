@@ -434,12 +434,26 @@ module.exports = function activate(api) {
         { id: '12', name: 'Billboard榜' },
     ];
 
+    const toHttps = (u) => String(u || '').trim().replace(/^http:\/\//i, 'https://');
+
     const fetchBoards = (src) => withCache(`boards:${src}`, 60 * 60 * 1000, async () => {
-        if (src === 'wy') return WY_BOARDS;
+        if (src === 'wy') {
+            try {
+                const d = await chartJson('https://music.163.com/api/toplist', { headers: WY_HEADERS });
+                const list = (d.list || []).map(b => ({
+                    id: String(b.id),
+                    name: String(b.name || ''),
+                    picUrl: toHttps(b.coverImgUrl),
+                    updateFreq: String(b.updateFrequency || ''),
+                })).filter(b => b.id && b.name);
+                if (list.length) return list;
+            } catch (e) { debug('wy boards fallback:', e.message); }
+            return WY_BOARDS;
+        }
         if (src === 'tx') {
             try {
                 const d = await chartJson('https://c.y.qq.com/v8/fcg-bin/fcg_myqq_toplist.fcg?g_tk=1928093487&inCharset=utf-8&outCharset=utf-8&notice=0&format=json&uin=0&needNewCode=1&platform=h5', { headers: { Referer: 'https://y.qq.com/' } });
-                const list = (d.data && d.data.topList || []).filter(b => b.id !== 201).map(b => ({ id: String(b.id), name: String(b.topTitle || '').replace(/^巅峰榜·/, ''), picUrl: b.picUrl || '' }));
+                const list = (d.data && d.data.topList || []).filter(b => b.id !== 201).map(b => ({ id: String(b.id), name: String(b.topTitle || '').replace(/^巅峰榜·/, ''), picUrl: toHttps(b.picUrl) }));
                 if (list.length) return list;
             } catch (e) { debug('tx boards fallback:', e.message); }
             return TX_BOARDS_FALLBACK;
@@ -447,12 +461,33 @@ module.exports = function activate(api) {
         if (src === 'kg') {
             try {
                 const d = await chartJson('http://mobilecdnbj.kugou.com/api/v5/rank/list?version=9108&plat=0&showtype=2&parentid=0&apiver=6&area_code=1&withsong=1');
-                const list = (d.data && d.data.info || []).filter(b => b.isvol === 1).map(b => ({ id: String(b.rankid), name: b.rankname, picUrl: (b.imgurl || '').replace('{size}', '400') }));
+                const list = (d.data && d.data.info || []).filter(b => b.isvol === 1).map(b => ({ id: String(b.rankid), name: b.rankname, picUrl: toHttps((b.imgurl || b.banner_9 || '').replace('{size}', '400')) }));
                 if (list.length) return list;
             } catch (e) { debug('kg boards fallback:', e.message); }
             return KG_BOARDS_FALLBACK;
         }
-        if (src === 'kw') return KW_BOARDS;
+        if (src === 'kw') {
+            try {
+                const d = await chartJson('http://wapi.kuwo.cn/api/pc/bang/list', { headers: { 'User-Agent': UA_PC } });
+                const list = [], seen = new Set();
+                const walk = (n) => {
+                    if (!n) return;
+                    if (String(n.source) === '2' && n.sourceid && !seen.has(String(n.sourceid))) {
+                        seen.add(String(n.sourceid));
+                        list.push({
+                            id: String(n.sourceid),
+                            name: String(n.name || n.disname || ''),
+                            picUrl: toHttps(n.pic5 || n.pic2 || n.pic),
+                            updateFreq: String(n.info || ''),
+                        });
+                    }
+                    for (const c of n.child || []) walk(c);
+                };
+                walk(d);
+                if (list.length) return list;
+            } catch (e) { debug('kw boards fallback:', e.message); }
+            return KW_BOARDS;
+        }
         throw new Error(`不支持的榜单平台 ${src}`);
     });
 
@@ -1159,8 +1194,15 @@ module.exports = function activate(api) {
     const qsSearchId = () => nodeCrypto.randomUUID();
     const qsCover = (di) => {
         const c = di && (di.cover_url || di.url_cover);
-        if (c && Array.isArray(c.urls) && c.urls[0] && c.uri) return c.urls[0] + c.uri;
-        return '';
+        if (!c) return '';
+        if (typeof c === 'string') return c.startsWith('https://') ? c : c.replace(/^http:\/\//i, 'https://');
+        const url = Array.isArray(c.urls) ? (c.urls.find(u => typeof u === 'string' && u.startsWith('https://')) || c.urls[0] || '') : '';
+        if (!url) return '';
+        const httpsUrl = String(url).replace(/^http:\/\//i, 'https://');
+        if (c.uri && httpsUrl.endsWith('/')) {
+            return `${httpsUrl}${c.uri}${c.template_prefix ? `~${c.template_prefix}-image.image` : ''}`;
+        }
+        return httpsUrl;
     };
     const qsExtractTrack = (raw) => (raw && (raw.track_entity || (raw.entity && raw.entity.media && raw.entity.media.track_entity) || (raw.entity && raw.entity.track) || raw.track)) || raw;
     const mapQsTrack = (raw) => {
@@ -1571,6 +1613,19 @@ module.exports = function activate(api) {
     api.rpc.handle('exportMyList', (arg) => exportMyList(arg || {}));
     api.rpc.handle('saveMergedList', (arg) => saveMergedList(arg || {}));
     api.rpc.handle('importScript', (arg) => importScript(arg || {}));
+    api.rpc.handle('pickAndImportScript', async () => {
+        if (!api.dialog || typeof api.dialog.pickFile !== 'function') {
+            throw new Error('当前宿主不支持原生文件选择');
+        }
+        const picked = await api.dialog.pickFile({
+            filters: [{ name: '自定义音源脚本', extensions: ['js', 'json', 'txt'] }],
+        });
+        if (!picked) return { cancelled: true };
+        const content = fs.readFileSync(picked, 'utf8');
+        const res = await importScript({ fileName: path.basename(picked), content });
+        const st = await loadScript(res.file);
+        return { cancelled: false, file: res.file, list: res.list, status: st };
+    });
     api.rpc.handle('readScript', (arg) => readScript(arg && arg.file));
     api.rpc.handle('saveScript', (arg) => saveScript(arg || {}));
     api.rpc.handle('deleteScript', (arg) => deleteScript(arg && arg.file));
@@ -1581,6 +1636,13 @@ module.exports = function activate(api) {
         await api.storage.set('settings', next);
         return next;
     });
+
+    if (api.media && typeof api.media.allow === 'function') {
+        const QS_IMAGE_HOSTS = ['byteimg.com', 'douyinpic.com', 'douyinstatic.com', 'pstatp.com'].flatMap(h => [h, `*.${h}`]);
+        try {
+            api.media.allow({ hosts: QS_IMAGE_HOSTS, followRedirects: true });
+        } catch (e) { debug('media.allow failed:', e && e.message); }
+    }
 
     api.onDispose(() => { teardownScript(); debug('mod stopped'); });
 
