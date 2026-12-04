@@ -116,6 +116,7 @@ export default function activate(folium) {
     let status = null;
     let initDone = false;
     let sourceHandle = null;
+    let uiRerender = null;
 
     // 「未选择脚本」是全新安装的预期状态，记 error 会被 Folium 2 当成界面出错弹红条
     const logScriptStatus = (s) => {
@@ -557,6 +558,10 @@ export default function activate(folium) {
         if (meta && meta.meta && meta.meta.audio_id) data.audio_id = String(meta.meta.audio_id);
         if (meta && meta.meta && meta.meta.copyrightId) data.copyrightId = String(meta.meta.copyrightId);
         if (providerSong.data && providerSong.data.songId) data.songId = String(providerSong.data.songId);
+        const lyricIds = {};
+        if (parsed && PLATFORMS[parsed.src] && PLATFORMS[parsed.src].host) {
+            lyricIds[PLATFORMS[parsed.src].host] = parsed.src === 'kg' ? String(parsed.hostId).toUpperCase() : String(parsed.hostId);
+        }
         return {
             id: String(providerSong.id),
             title: String(providerSong.title || ''),
@@ -564,6 +569,7 @@ export default function activate(folium) {
             ...(album ? { album } : {}),
             ...(providerSong.durationMs ? { durationMs: providerSong.durationMs } : {}),
             ...(providerSong.coverUrl ? { coverUrl: providerSong.coverUrl } : {}),
+            ...(Object.keys(lyricIds).length ? { lyricIds } : {}),
             data,
         };
     };
@@ -869,36 +875,51 @@ export default function activate(folium) {
                     await readyPromise;
                     const parsed = splitId(song.id);
                     if (!parsed || !PLATFORMS[parsed.src]) return null;
-                    if (!PLATFORMS[parsed.src].host) {
+                    if (PLATFORMS[parsed.src].host) {
                         try {
-                            const r = await folium.rpc.call('platformLyric', { source: parsed.src, musicInfo: await buildMusicInfo(parsed, song) });
-                            if (r && r.lrc) return { main: { format: 'lrc', text: r.lrc, ...(r.tlyric ? { translationText: r.tlyric } : {}) } };
-                        } catch { /* 无歌词 */ }
-                        return null;
+                            let hostSong = (songCache.get(song.id) || {}).hostSong || null;
+                            if (!hostSong) {
+                                hostSong = await resolveHostSong(parsed);
+                                if (hostSong) {
+                                    const cached = songCache.get(song.id);
+                                    if (cached) cached.hostSong = hostSong;
+                                }
+                            }
+                            const lyrics = hostSong ? await folium.omni.getLyrics(hostSong).catch(() => null) : null;
+                            if (lyrics) {
+                                if (lyrics.isPureMusic) return { isPureMusic: true };
+                                const lines = lyrics.lines || [];
+                                if (lines.length) {
+                                    const text = lines.map(l => `${lrcTime(l.startTime)}${l.fullText}`).join('\n');
+                                    const translated = lines.filter(l => l.translation);
+                                    const romanized = lines.filter(l => l.romanization);
+                                    return {
+                                        main: {
+                                            format: 'lrc',
+                                            text,
+                                            ...(translated.length ? { translationText: translated.map(l => `${lrcTime(l.startTime)}${l.translation}`).join('\n') } : {}),
+                                            ...(romanized.length ? { romanizationText: romanized.map(l => `${lrcTime(l.startTime)}${l.romanization}`).join('\n') } : {}),
+                                        },
+                                    };
+                                }
+                            }
+                        } catch { /* 宿主音源未启用或查询失败时回退直连歌词接口 */ }
                     }
-                    let hostSong = (songCache.get(song.id) || {}).hostSong || null;
-                    if (!hostSong) {
-                        hostSong = await resolveHostSong(parsed);
-                        if (!hostSong) return null;
-                        const cached = songCache.get(song.id);
-                        if (cached) cached.hostSong = hostSong;
-                    }
-                    const lyrics = await folium.omni.getLyrics(hostSong).catch(() => null);
-                    if (!lyrics) return null;
-                    if (lyrics.isPureMusic) return { isPureMusic: true };
-                    const lines = lyrics.lines || [];
-                    if (!lines.length) return null;
-                    const text = lines.map(l => `${lrcTime(l.startTime)}${l.fullText}`).join('\n');
-                    const translated = lines.filter(l => l.translation);
-                    const romanized = lines.filter(l => l.romanization);
-                    return {
-                        main: {
-                            format: 'lrc',
-                            text,
-                            ...(translated.length ? { translationText: translated.map(l => `${lrcTime(l.startTime)}${l.translation}`).join('\n') } : {}),
-                            ...(romanized.length ? { romanizationText: romanized.map(l => `${lrcTime(l.startTime)}${l.romanization}`).join('\n') } : {}),
-                        },
-                    };
+                    try {
+                        const r = await folium.rpc.call('platformLyric', { source: parsed.src, musicInfo: await buildMusicInfo(parsed, song) });
+                        if (r && r.lrc) {
+                            return {
+                                main: {
+                                    format: 'lrc',
+                                    text: r.lrc,
+                                    ...(r.tlyric ? { translationText: r.tlyric } : {}),
+                                    ...(r.romalrc ? { romanizationText: r.romalrc } : {}),
+                                },
+                                ...(r.yrc ? { wordByWord: { format: 'yrc', text: r.yrc } } : {}),
+                            };
+                        }
+                    } catch { /* 无歌词 */ }
+                    return null;
                 },
             },
             'auth@1': {
@@ -1338,7 +1359,6 @@ export default function activate(folium) {
     })();
 
     // ---- 汇声管理（仅保留原生「汇声」曲库无法替代的音源脚本管理、偏好设置与歌单导入/合并/导出工具）----
-    let uiRerender = null;
     let renderImpl = null;
     let uiState = null;
     let uiInited = false;

@@ -1380,12 +1380,66 @@ module.exports = function activate(api) {
         debug('platformSearch', source, q, p, r.songs.length);
         return r;
     };
+    const wyLyric = async (id) => {
+        if (!id) return null;
+        const d = await chartJson(`https://music.163.com/api/song/lyric?id=${encodeURIComponent(String(id))}&lv=1&kv=1&tv=-1&rv=-1`, { headers: WY_HEADERS });
+        const lrc = (d && d.lrc && d.lrc.lyric) || '';
+        const yrc = (d && d.yrc && d.yrc.lyric) || '';
+        const tlyric = (d && d.tlyric && d.tlyric.lyric) || '';
+        const romalrc = (d && d.romalrc && d.romalrc.lyric) || '';
+        if (!lrc && !yrc) return null;
+        return { lrc: lrc || yrc, ...(yrc ? { yrc } : {}), ...(tlyric ? { tlyric } : {}), ...(romalrc ? { romalrc } : {}) };
+    };
+    const txLyric = async (info) => {
+        let mid = info.songmid || (/^[A-Za-z0-9]{10,}$/.test(String(info.id || '')) ? String(info.id) : null);
+        if (!mid && info.id) mid = await resolveTxMid(info.id).catch(() => null);
+        if (!mid) return null;
+        const d = await chartJson(`https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=${encodeURIComponent(mid)}&format=json&nobase64=1`, { headers: { Referer: 'https://y.qq.com/', 'User-Agent': UA_PC } });
+        const lrc = (d && d.lyric) || '';
+        const tlyric = (d && d.trans) || '';
+        if (!lrc) return null;
+        return { lrc, ...(tlyric ? { tlyric } : {}) };
+    };
+    const kgLyric = async (info) => {
+        const hash = String(info.hash || '').trim();
+        const kw = [info.name, info.singer].filter(Boolean).join('-').trim();
+        const durMs = Math.max(0, Math.round((Number(info.interval) || 0) * 1000));
+        const qs = new URLSearchParams({ ver: '1', man: 'yes', client: 'pc' });
+        if (hash) qs.set('hash', hash);
+        if (kw) qs.set('keyword', kw);
+        if (durMs) qs.set('duration', String(durMs));
+        let d = await chartJson(`http://lyrics.kugou.com/search?${qs.toString()}`).catch(() => null);
+        let cand = d && Array.isArray(d.candidates) ? d.candidates[0] : null;
+        if (!cand && hash && kw) {
+            const qs2 = new URLSearchParams({ ver: '1', man: 'yes', client: 'pc', keyword: kw });
+            if (durMs) qs2.set('duration', String(durMs));
+            d = await chartJson(`http://lyrics.kugou.com/search?${qs2.toString()}`).catch(() => null);
+            cand = d && Array.isArray(d.candidates) ? d.candidates[0] : null;
+        }
+        if (!cand || !cand.id || !cand.accesskey) return null;
+        const dl = await chartJson(`http://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(cand.id)}&accesskey=${encodeURIComponent(cand.accesskey)}&fmt=lrc&charset=utf8`);
+        const raw = dl && dl.content ? Buffer.from(String(dl.content), 'base64').toString('utf8').replace(/^\uFEFF/, '') : '';
+        return raw ? { lrc: raw } : null;
+    };
     const platformLyric = async ({ source, musicInfo }) => {
         const info = musicInfo || {};
-        if (source === 'kw') return kwLyric(info.songmid || info.id);
-        if (source === 'mg') return mgLyric(info);
-        if (source === 'qs') return qsLyric(info.songmid || info.id);
-        throw new Error(`不支持的歌词平台 ${source}`);
+        let r = null;
+        try {
+            if (source === 'wy') r = await wyLyric(info.id || info.songmid);
+            else if (source === 'tx') r = await txLyric(info);
+            else if (source === 'kg') r = await kgLyric(info);
+            else if (source === 'kw') r = await kwLyric(info.songmid || info.id);
+            else if (source === 'mg') r = await mgLyric(info);
+            else if (source === 'qs') r = await qsLyric(info.songmid || info.id);
+        } catch (e) { debug('platformLyric primary failed:', source, e && e.message); }
+        if (r && r.lrc) return r;
+        if (source !== 'kg' && info.name) {
+            try {
+                const fb = await kgLyric({ name: info.name, singer: info.singer, interval: info.interval });
+                if (fb && fb.lrc) return fb;
+            } catch { /* 兜底无歌词 */ }
+        }
+        return null;
     };
 
     // ---- 我的歌单（持久化收藏）----
